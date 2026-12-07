@@ -2,6 +2,7 @@ import * as React from "react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "./services/api";
 import AdminPanel from "./components/AdminPanel";
+import SeatMap from "./components/SeatMap/SeatMap";
 import { cartSummary, formatMoney, parseSeatLabel, secondsUntil } from "./utils/cart";
 import { dedupePublishedEvents, REPORT_LABELS, resolveSaleEvent } from "./utils/ui";
 
@@ -200,6 +201,16 @@ export default function App() {
     [shows, selectedShow],
   );
 
+  const selectedSeatIds = useMemo(
+    () => cart.filter((item) => item.silla).map((item) => item.silla),
+    [cart],
+  );
+
+  const generalQuantities = useMemo(
+    () => Object.fromEntries(cart.filter((item) => !item.silla).map((item) => [item.seccion, item.cantidad])),
+    [cart],
+  );
+
   async function chooseShow(showId) {
     const requestId = ++availabilityRequest.current;
     setSelectedShow(showId);
@@ -222,6 +233,46 @@ export default function App() {
       setMessage(requestError(error));
       if (error.status === 401) setTab("boletas");
     }
+  }
+
+  async function refreshAvailability({ silent = false } = {}) {
+    const showId = selectedShow;
+    if (!showId) return;
+    const requestId = ++availabilityRequest.current;
+    if (!silent) setAvailabilityLoading(true);
+    try {
+      const { data } = await api.availability(showId);
+      if (requestId !== availabilityRequest.current) return;
+      setAvailability(data);
+      if (!reservation) {
+        // Quita del carrito lo que otra persona haya tomado mientras tanto.
+        const free = new Set(
+          (data.secciones || []).flatMap((section) =>
+            (section.sillas || []).filter((seat) => seat.estado === "libre").map((seat) => seat.silla)),
+        );
+        const generalAvailable = new Map(
+          (data.secciones || []).filter((section) => !section.sillas).map((section) => [section.seccion, section.disponibles]),
+        );
+        setCart((current) => current
+          .filter((item) => !item.silla || free.has(item.silla))
+          .map((item) => (item.silla || !generalAvailable.has(item.seccion)
+            ? item
+            : { ...item, cantidad: Math.min(item.cantidad, generalAvailable.get(item.seccion)) }))
+          .filter((item) => item.silla || item.cantidad > 0));
+      }
+    } catch (error) {
+      if (requestId !== availabilityRequest.current) return;
+      setMessage(requestError(error));
+    } finally {
+      if (requestId === availabilityRequest.current) setAvailabilityLoading(false);
+    }
+  }
+
+  function addGeneralTicket(section) {
+    const zone = availability?.secciones?.find((item) => item.seccion === section);
+    const current = cart.find((item) => item.seccion === section && !item.silla)?.cantidad || 0;
+    if (!zone || current >= zone.disponibles) return;
+    setGeneralQuantity(section, current + 1);
   }
 
   function toggleSeat(section, seat) {
@@ -278,6 +329,7 @@ export default function App() {
       const { data } = await api.reserve(selectedShow, reservationItems);
       setReservation(data);
       setMessage("Reserva creada durante 10 minutos.");
+      refreshAvailability({ silent: true });
     } catch (error) {
       setMessage(requestError(error));
       if (error.status === 401) setTab("boletas");
@@ -305,6 +357,7 @@ export default function App() {
       setReservation(null);
       setCart([]);
       setMessage("Pago simulado completado.");
+      refreshAvailability({ silent: true });
       await loadTickets();
     } catch (error) {
       setMessage(requestError(error));
@@ -511,49 +564,57 @@ export default function App() {
           </aside>
 
           <div className="panel map">
-            <h2>Mapa de sillas y zonas</h2>
+            <div className="section-heading">
+              <h2>
+                Mapa de sillas y zonas
+                {selectedShowData && <small className="map-subtitle">{selectedShowData.eventoNombre} · {selectedShowData.ciudad}</small>}
+              </h2>
+              {availability && (
+                <button type="button" className="map-refresh" onClick={() => refreshAvailability()} disabled={availabilityLoading}>
+                  {availabilityLoading ? "Actualizando..." : "Actualizar"}
+                </button>
+              )}
+            </div>
             {!availability ? (
               <p className="empty">{availabilityLoading ? "Cargando disponibilidad..." : "Selecciona una función."}</p>
             ) : (
-              availability.secciones.map((section) => (
-                <div className="section" key={section.seccion}>
-                  <h3>{section.seccion} · {section.tipo}</h3>
-                  {section.sillas ? (
-                    <div className="seats">
-                      {section.sillas.map((seat) => (
-                        (() => {
-                          const label = parseSeatLabel(seat.silla, section.seccion);
-                          return (
-                            <button
-                              key={seat.silla}
-                              className={`seat ${seat.estado} ${cart.some((item) => item.silla === seat.silla) ? "selected" : ""}`}
-                              title={`${label.seccion} · fila ${label.fila} · silla ${label.numero} · ${seat.estado}`}
-                              onClick={() => toggleSeat(section.seccion, seat)}
-                            >
-                              <span>{label.fila}</span>
-                              <strong>{label.numero}</strong>
-                            </button>
-                          );
-                        })()
-                      ))}
-                    </div>
-                  ) : (
-                    <div className="general-zone">
-                      <p>Zona general: {section.disponibles} disponibles</p>
-                      <label>
-                        Cantidad
-                        <input
-                          type="number"
-                          min="0"
-                          max={section.disponibles}
-                          value={cart.find((item) => item.seccion === section.seccion && !item.silla)?.cantidad || 0}
-                          onChange={(event) => setGeneralQuantity(section.seccion, event.target.value)}
-                        />
-                      </label>
-                    </div>
-                  )}
-                </div>
-              ))
+              <>
+                <SeatMap
+                  availability={availability}
+                  prices={selectedShowData?.precios}
+                  selectedIds={selectedSeatIds}
+                  generalQuantities={generalQuantities}
+                  onSeatClick={toggleSeat}
+                  onGeneralClick={addGeneralTicket}
+                />
+                {availability.secciones.some((section) => !section.sillas) && (
+                  <div className="general-zones">
+                    <h3>Zonas generales (sin silla asignada)</h3>
+                    {availability.secciones.filter((section) => !section.sillas).map((section) => (
+                      <div className="general-zone" key={section.seccion}>
+                        <p>
+                          <strong>{section.seccion}</strong> · {section.disponibles} disponibles
+                          {selectedShowData?.precios?.[section.seccion] != null && ` · ${formatMoney(selectedShowData.precios[section.seccion])} c/u`}
+                        </p>
+                        <label>
+                          Cantidad
+                          <input
+                            type="number"
+                            min="0"
+                            max={section.disponibles}
+                            disabled={selectedShowData?.precios?.[section.seccion] == null}
+                            value={generalQuantities[section.seccion] || 0}
+                            onChange={(event) => setGeneralQuantity(
+                              section.seccion,
+                              Math.min(Number(event.target.value || 0), section.disponibles),
+                            )}
+                          />
+                        </label>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </>
             )}
           </div>
 
@@ -574,7 +635,9 @@ export default function App() {
                       <strong>{item.etiqueta || item.silla}</strong>
                       {item.silla && (() => {
                         const label = parseSeatLabel(item.silla, item.seccion);
-                        return <small>Sección {label.seccion} · fila {label.fila} · silla {label.numero}</small>;
+                        return label.mesa !== "-"
+                          ? <small>Sección {label.seccion} · mesa {label.mesa}</small>
+                          : <small>Sección {label.seccion} · fila {label.fila} · silla {label.numero}</small>;
                       })()}
                       {!item.silla && <small>{item.cantidad} cupo(s) · {formatMoney(item.precioUnitario)} c/u</small>}
                       {item.silla && <small>{formatMoney(item.precioUnitario)} c/u</small>}

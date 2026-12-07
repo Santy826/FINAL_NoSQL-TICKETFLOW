@@ -326,3 +326,36 @@ nav .logout-button { border: 1px solid rgba(255,255,255,.35); }
   .record-meta { display: none; }
   .two-columns { grid-template-columns: 1fr; }
 }
+
+/* Mapa de sillas (componente SeatMap) */
+.panel.map { min-width: 0; }
+.panel.map .section-heading { gap: 12px; margin-bottom: 8px; }
+.panel.map .section-heading h2 { margin: 0; }
+.map-subtitle { display: block; margin-top: 4px; font-size: 13px; font-weight: 500; color: #64748b; }
+.map-refresh {
+  border: 1px solid #cbd5e1;
+  border-radius: 8px;
+  padding: 8px 12px;
+  color: #1e3a8a;
+  background: #fff;
+  white-space: nowrap;
+}
+.map-refresh:disabled { opacity: .6; cursor: progress; }
+.general-zones { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 10px; margin-top: 14px; }
+.general-zones h3 { grid-column: 1 / -1; margin: 0; font-size: 15px; }
+.general-zones .general-zone { padding: 10px; border: 1px solid #e2e8f0; border-radius: 10px; background: #f8fafc; }
+.general-zones .general-zone p { margin: 0; }
+.toggle-cancelled { display: flex; align-items: center; gap: 6px; margin: 0 0 10px; font-size: 13px; color: #64748b; }
+
+/* Ampliar escenario */
+.zone-card { margin-top: 10px; padding: 12px; border: 1px solid #e2e8f0; border-radius: 10px; display: grid; gap: 8px; }
+.zone-card header { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; }
+.zone-card header div { display: flex; flex-direction: column; }
+.zone-card header span, .zone-card header small { color: #64748b; font-size: 12px; }
+.zone-rows { display: grid; gap: 6px; }
+.zone-row { display: grid; grid-template-columns: 1fr 80px auto; align-items: center; gap: 8px; font-size: 13px; }
+.zone-row.add { grid-template-columns: 1fr 80px auto; padding-top: 6px; border-top: 1px dashed #e2e8f0; }
+.zone-row.add:has(> :nth-child(4)) { grid-template-columns: 1fr 80px 110px auto; }
+.zone-row input { min-width: 0; padding: 7px 8px; border: 1px solid #cbd5e1; border-radius: 8px; }
+.zone-row button { border: 0; border-radius: 8px; padding: 8px 10px; color: #1e3a8a; background: #dbeafe; font-weight: 700; white-space: nowrap; }
+.zone-row button:disabled, .show-builder button:disabled { opacity: .55; cursor: progress; }

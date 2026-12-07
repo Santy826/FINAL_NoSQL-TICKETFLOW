@@ -19,7 +19,10 @@ export function dedupePublishedEvents(events) {
   return [...new Map(
     events
       .filter((event) => event.estado === "publicado")
-      .map((event) => [event._id, event]),
+      .map((event) => [event._id, {
+        ...event,
+        funciones: (event.funciones || []).filter((show) => !["cancelada", "cancelado"].includes(show.estado)),
+      }])
   ).values()];
 }
 
