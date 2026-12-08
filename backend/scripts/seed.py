@@ -68,18 +68,10 @@ def seed():
                         {"fila": "3", "sillas": 50},
                     ],
                 },
-                {
-                    "codigo": "SUR",
-                    "tipo": "numerada",
-                    "filas": [
-                        {"fila": "1", "sillas": 50},
-                        {"fila": "2", "sillas": 50},
-                    ],
-                },
                 {"codigo": "ORIENTAL", "tipo": "general", "capacidad": 5000},
                 {"codigo": "OCCIDENTAL", "tipo": "general", "capacidad": 3000},
             ],
-            "capacidad_total": 8250,
+            "capacidad_total": 8150,
         },
         {
             "_id": "rec_comedy_01",
@@ -156,7 +148,6 @@ def seed():
                     "estado": "abierta",
                     "precios": {
                         "NORTE": 250000,
-                        "SUR": 200000,
                         "ORIENTAL": 80000,
                         "OCCIDENTAL": 120000,
                     },
@@ -169,7 +160,6 @@ def seed():
                     "estado": "abierta",
                     "precios": {
                         "NORTE": 250000,
-                        "SUR": 200000,
                         "ORIENTAL": 80000,
                         "OCCIDENTAL": 120000,
                     },

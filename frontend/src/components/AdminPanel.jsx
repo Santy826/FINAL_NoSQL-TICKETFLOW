@@ -1,6 +1,9 @@
 import * as React from "react";
 import { useEffect, useState } from "react";
 import { api } from "../services/api";
+import VenueExpansion from "./VenueExpansion";
+import ZoneCodeSelect from "./ZoneCodeSelect";
+import { zoneOption } from "../utils/venueEdit";
 
 function errorMessage(error) {
   if (error.status === 401) return "La sesión expiró. Inicia sesión nuevamente.";
@@ -45,6 +48,7 @@ export default function AdminPanel({ role, onMessage, onAuthExpired }) {
   const [refundAction, setRefundAction] = useState({ id: "", motivo: "Solicitud rechazada por el organizador" });
   const [ticket, setTicket] = useState({ codigo: "", puerta: "PUERTA-1" });
   const [tickets, setTickets] = useState([]);
+  const [showCancelled, setShowCancelled] = useState(false);
 
   async function safeCall(action) {
     try {
@@ -111,7 +115,7 @@ export default function AdminPanel({ role, onMessage, onAuthExpired }) {
   function addVenueSection() {
     const code = sectionDraft.codigo.trim().toUpperCase();
     if (!code) {
-      onMessage("Escribe el nombre o código de la sección.");
+      onMessage("Selecciona la zona de la lista.");
       return;
     }
     let section;
@@ -254,6 +258,10 @@ export default function AdminPanel({ role, onMessage, onAuthExpired }) {
     }
   }
 
+  const isCancelled = (item) => ["cancelado", "cancelada"].includes(item.estado);
+  const cancelledCount = events.filter(isCancelled).length;
+  const visibleEvents = showCancelled ? events : events.filter((item) => !isCancelled(item));
+
   async function cancelEvent(id) {
     const result = await safeCall(() => api.adminEvents.cancel(id));
     if (result) {
@@ -281,7 +289,7 @@ export default function AdminPanel({ role, onMessage, onAuthExpired }) {
       return;
     }
     if (batch.tipo === "nueva_seccion" && !batch.seccion) {
-      onMessage("Escribe el código de la nueva sección.");
+      onMessage("Selecciona la zona nueva de la lista.");
       return;
     }
     if ((batch.tipo === "preventa" || batch.tipo === "ampliacion") && !batch.seccion) {
@@ -373,6 +381,7 @@ export default function AdminPanel({ role, onMessage, onAuthExpired }) {
           ["venues", "1. Recintos"],
           ["organizers", "2. Organizadores"],
           ["events", "3. Eventos"],
+          ...(adminOnly ? [["stage", "3.1 Ampliar escenario"]] : []),
           ["batches", "4. Lotes y facturas"],
           ["refunds", "5. Devoluciones"],
           ["tickets", "6. Acceso en puertas"],
@@ -401,8 +410,9 @@ export default function AdminPanel({ role, onMessage, onAuthExpired }) {
             <label>Dirección<input value={venue.direccion} onChange={(e) => setVenue({ ...venue, direccion: e.target.value })} /></label>
             <div className="section-builder">
               <h4>Agregar una localidad o sección</h4>
-              <label>Código visible
-                <input value={sectionDraft.codigo} onChange={(e) => setSectionDraft({ ...sectionDraft, codigo: e.target.value })} placeholder="Ej. NORTE, PLATEA, VIP" />
+              <label>Zona
+                <ZoneCodeSelect value={sectionDraft.codigo} taken={venueSections.map((item) => item.codigo)}
+                  onChange={(codigo) => setSectionDraft({ ...sectionDraft, codigo, tipo: zoneOption(codigo)?.tipo || sectionDraft.tipo })} />
               </label>
               <label>Tipo de localidad
                 <select value={sectionDraft.tipo} onChange={(e) => setSectionDraft({ ...sectionDraft, tipo: e.target.value })}>
@@ -566,7 +576,14 @@ export default function AdminPanel({ role, onMessage, onAuthExpired }) {
 
           <div className="records card">
             <div className="form-title"><span>Eventos</span><h3>Agenda registrada</h3></div>
-            {busy ? <p>Cargando...</p> : events.map((item) => (
+            {cancelledCount > 0 && (
+              <label className="toggle-cancelled">
+                <input type="checkbox" checked={showCancelled} onChange={(e) => setShowCancelled(e.target.checked)} />
+                Mostrar cancelados ({cancelledCount})
+              </label>
+            )}
+            {!busy && !visibleEvents.length && <p className="empty">No hay eventos activos registrados.</p>}
+            {busy ? <p>Cargando...</p> : visibleEvents.map((item) => (
               <article className="record" key={item._id}>
                 <div className="record-main"><strong>{item.nombre}</strong><span>{item.categoria} · {item.funciones?.length || 0} función(es)</span></div>
                 <div className="record-meta">{item.estado}</div>
@@ -576,6 +593,10 @@ export default function AdminPanel({ role, onMessage, onAuthExpired }) {
             ))}
           </div>
         </div>
+      )}
+
+      {section === "stage" && adminOnly && (
+        <VenueExpansion safeCall={safeCall} onMessage={onMessage} />
       )}
 
       {section === "batches" && (
@@ -613,7 +634,12 @@ export default function AdminPanel({ role, onMessage, onAuthExpired }) {
                 </select>
               </label>
             )}
-            {batch.tipo === "nueva_seccion" && <label>Código de la nueva sección<input placeholder="Ej. VIP" value={batch.seccion} onChange={(e) => setBatch({ ...batch, seccion: e.target.value })} /></label>}
+            {batch.tipo === "nueva_seccion" && (
+              <label>Zona nueva
+                <ZoneCodeSelect value={batch.seccion} taken={(selectedBatchVenue?.secciones || []).map((item) => item.codigo)}
+                  onChange={(seccion) => setBatch({ ...batch, seccion })} />
+              </label>
+            )}
             {(batch.tipo === "preventa" || batch.tipo === "ampliacion") && (
               <label>Zona general
                 <select value={batch.seccion} onChange={(e) => setBatch({ ...batch, seccion: e.target.value })}>

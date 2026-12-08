@@ -62,9 +62,9 @@ export const api = {
         idempotencyKey,
         metodoPago: "simulado",
       }),
-  getReservation: (reservationId) =>
-      request(`/api/v1/reservations/${reservationId}`),
     }),
+  getReservation: (reservationId) =>
+    request(`/api/v1/reservations/${reservationId}`),
   mineTickets: () => request("/api/v1/tickets/mine"),
   report: (name, filters = {}) => {
     const params = new URLSearchParams();
