@@ -3,7 +3,7 @@ from unittest.mock import MagicMock
 from fastapi.testclient import TestClient
 
 from app.main import app
-from app.api.dependencies import _get_db, _get_redis, get_current_user
+from app.api.dependencies import _get_db, _get_optional_redis, _get_redis, get_current_user
 
 
 @pytest.fixture
@@ -47,6 +47,7 @@ def regular_user():
 def client(mock_db, mock_redis):
     app.dependency_overrides[_get_db] = lambda: mock_db
     app.dependency_overrides[_get_redis] = lambda: mock_redis
+    app.dependency_overrides[_get_optional_redis] = lambda: mock_redis
     with TestClient(app) as test_client:
         yield test_client
     app.dependency_overrides.clear()

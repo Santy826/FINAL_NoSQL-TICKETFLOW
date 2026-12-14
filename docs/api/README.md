@@ -1,356 +1,116 @@
-# Contratos de API REST — TicketFlow (v1)
+# API REST (v1)
 
-Endpoints implementados por el **Integrante 1**. Todos los endpoints tienen como base el prefijo `/api/v1` y siguen el estándar REST con formato JSON.
+La **referencia completa** es Swagger, generado desde el código: http://localhost:8000/docs
+(también ReDoc en `/redoc` y el esquema en `/openapi.json`). Cada endpoint tiene descripción
+en español, roles, esquema de entrada y salida, y errores posibles; `tests/unit/test_openapi.py`
+impide que una ruta quede sin documentar.
 
----
+Este documento es un índice para ubicarse rápido.
 
-## 1. Módulo de Autenticación (`/api/v1/auth`)
+## Convenciones
 
-### `POST /api/v1/auth/register`
-* **Permiso:** Público
-* **Cuerpo de la petición:**
-```json
-{
-  "nombre": "Carlos Gómez",
-  "correo": "carlos@correo.com",
-  "contrasena": "ClaveSegura123!",
-  "fechaNacimiento": "1998-07-20",
-  "rol": "comprador"
-}
+- Prefijo: `/api/v1`. Formato JSON. Fechas ISO 8601.
+- Autenticación: cabecera `Authorization: Bearer <access_token>` (obtenido en `POST /auth/login`).
+  🔒 = requiere sesión.
+- **Errores:** `{"detail": "mensaje"}`. Los errores de validación (`422`) traen en `detail` la
+  lista de campos inválidos. `POST /tickets/validate` agrega `validacion` con el intento registrado.
+
+| Código | Significado |
+|---|---|
+| `400` | Solicitud incoherente |
+| `401` | Sin token, token inválido o sesión cerrada |
+| `403` | El rol no alcanza o el recurso es de otro usuario |
+| `404` | No existe |
+| `409` | Conflicto de estado: silla tomada, reserva expirada, duplicado, idempotencia |
+| `422` | Datos inválidos o regla de negocio incumplida |
+| `429` | Límite de solicitudes superado (incluye `Retry-After`) |
+| `503` | MongoDB o Redis no disponibles |
+
+## Endpoints
+
+### Autenticación
+| Método | Ruta | Descripción | Acceso |
+|---|---|---|---|
+| POST | `/auth/register` | Registrar usuario | Público |
+| POST | `/auth/login` | Iniciar sesión (JWT + sesión Redis) | Público |
+| POST | `/auth/logout` | Cerrar sesión | 🔒 |
+
+### Recintos y organizadores
+| Método | Ruta | Descripción | Acceso |
+|---|---|---|---|
+| GET | `/venues` · `/venues/{id}` | Listar / obtener recintos | 🔒 |
+| POST · PATCH · DELETE | `/venues` · `/venues/{id}` | Crear / actualizar / eliminar recinto | administrador |
+| GET | `/organizers` · `/organizers/{id}` · `/organizers/{id}/events` | Listar / obtener organizadores y sus eventos | 🔒 |
+| POST · PATCH · DELETE | `/organizers` · `/organizers/{id}` | Crear / actualizar / eliminar organizador | administrador |
+
+### Eventos y disponibilidad
+| Método | Ruta | Descripción | Acceso |
+|---|---|---|---|
+| GET | `/events` · `/events/{id}` | Cartelera y detalle (caché Redis, cabecera `X-Cache`) | Público |
+| POST | `/events` | Crear evento con funciones | organizador, administrador |
+| PATCH | `/events/{id}` · `/cancel` · `/publish` | Editar, cancelar, publicar | organizador, administrador |
+| POST | `/events/{id}/shows` | Agregar funciones | organizador, administrador |
+| GET | `/shows/{id}/availability` | Capacidad y disponibles por sección | Público |
+| GET | `/shows/{id}/seats` | Estado de cada silla (`libre`, `reservada`, `vendida`) | Público |
+
+### Compra
+| Método | Ruta | Descripción | Acceso |
+|---|---|---|---|
+| POST | `/reservations` | Reservar sillas o cupos por 10 minutos | 🔒 |
+| GET | `/reservations` | Listar reservas (`alcance=mias\|todas`, `estado`, `funcion_id`) | 🔒 (`todas`: organizador, administrador) |
+| GET · DELETE | `/reservations/{id}` | Obtener / cancelar una reserva propia | 🔒 |
+| POST | `/orders` | Pagar una reserva (idempotente) | comprador, administrador |
+| GET | `/orders/{id}` · `/users/{id}/orders` | Orden y órdenes de un comprador | 🔒 (propias o administrador) |
+
+### Boletas, devoluciones y lotes
+| Método | Ruta | Descripción | Acceso |
+|---|---|---|---|
+| GET | `/tickets/mine` · `/tickets/{id}` | Mis boletas con QR / una boleta | 🔒 |
+| GET | `/tickets/all` | Todas las boletas | administrador, validador |
+| POST | `/tickets/validate` | Validar en puerta | validador, administrador |
+| POST | `/refunds` | Solicitar reembolso o cambio de función | 🔒 (dueño de la boleta) |
+| GET | `/refunds/{id}` | Obtener solicitud | 🔒 |
+| PATCH | `/refunds/{id}/approve` · `/reject` | Aprobar / rechazar | organizador (de sus eventos), administrador |
+| POST | `/batches` | Crear lote de cupos y su factura | organizador, administrador |
+| GET | `/invoices` | Facturas | organizador (las suyas), administrador |
+
+### Reportes (administrador u organizador; caché de 5 min, cabecera `X-Cache`)
+| Ruta | Reporte |
+|---|---|
+| `/reports/occupancy` | R-01 Ocupación por función y sección |
+| `/reports/inventory-value` | R-02 Valor del inventario disponible |
+| `/reports/sales` | R-03 Boletas vendidas por rango de fechas |
+| `/reports/organizers` | R-04 Organizadores y eventos |
+| `/reports/show-availability` | R-05 Disponibilidad por evento y función |
+| `/reports/buyers-by-age` | R-06 Compradores por rango de edad |
+| `/reports/sales-by-type` | R-07 Ventas por tipo de evento |
+| `/reports/top-seats` | R-08 Sillas más vendidas |
+| `/reports/revenue` | R-09 Ingresos por organizador |
+| `/reports/low-sales` | R-10 Eventos próximos con baja venta |
+| `/reports/refunds` | R-11 Devoluciones |
+| `/reports/fraud-attempts` | R-12 Intentos de fraude |
+| `/reports/attendance` | R-13 Asistencia |
+
+`GET /` (fuera del prefijo) informa el estado del servicio.
+
+## Ejemplo: flujo de compra
+
+```http
+POST /api/v1/reservations
+Authorization: Bearer <token>
+
+{ "funcionId": "fn_rock_01",
+  "items": [ { "seccion": "NORTE", "silla": "NORTE-1-12", "cantidad": 1 },
+             { "seccion": "ORIENTAL", "cantidad": 2 } ] }
 ```
-* **Respuesta exitosa (201 Created):**
-```json
-{
-  "_id": "usr_carlos_01",
-  "nombre": "Carlos Gómez",
-  "correo": "carlos@correo.com",
-  "fechaNacimiento": "1998-07-20",
-  "rol": "comprador"
-}
+→ `201` con `_id`, `estado: "activa"` y `expiraEn` (10 minutos después). Si la silla está
+tomada → `409`.
+
+```http
+POST /api/v1/orders
+Authorization: Bearer <token>
+
+{ "reservaId": "res_7f31a2c0", "idempotencyKey": "pago-res_7f31a2c0-1", "metodoPago": "simulado" }
 ```
-
-### `POST /api/v1/auth/login`
-* **Permiso:** Público
-* **Cuerpo de la petición:**
-```json
-{
-  "correo": "carlos@correo.com",
-  "contrasena": "ClaveSegura123!"
-}
-```
-* **Respuesta exitosa (200 OK):**
-```json
-{
-  "access_token": "eyJhbGciOiJIUzI1NiIsIn...",
-  "token_type": "bearer",
-  "usuario": {
-    "_id": "usr_carlos_01",
-    "nombre": "Carlos Gómez",
-    "correo": "carlos@correo.com",
-    "fechaNacimiento": "1998-07-20",
-    "rol": "comprador"
-  }
-}
-```
-
-### `POST /api/v1/auth/logout`
-* **Permiso:** Autenticado (Header: `Authorization: Bearer <token>`)
-* **Respuesta:** 204 No Content (Invalida la sesión en Redis)
-
----
-
-## 2. Módulo de Recintos (`/api/v1/venues`)
-
-### `POST /api/v1/venues`
-* **Permiso:** `administrador`
-* **Cuerpo de la petición (Ejemplo teatro):**
-```json
-{
-  "nombre": "Teatro Municipal",
-  "tipo": "teatro",
-  "ciudad": "Cali",
-  "direccion": "Cra 5 # 6-32",
-  "secciones": [
-    {
-      "codigo": "PLATEA",
-      "tipo": "numerada",
-      "filas": [
-        { "fila": "A", "sillas": 20 },
-        { "fila": "B", "sillas": 22 }
-      ]
-    },
-    {
-      "codigo": "GENERAL",
-      "tipo": "general",
-      "capacidad": 250
-    }
-  ]
-}
-```
-* **Respuesta exitosa (201 Created):** Retorna el documento creado incluyendo `_id` y `capacidad_total: 292`.
-
-### `GET /api/v1/venues`
-* **Permiso:** Autenticado
-* **Query params:** `?ciudad=Cali&tipo=teatro` (opcionales)
-* **Respuesta exitosa (200 OK):** Lista de recintos coincidentes.
-
-### `GET /api/v1/venues/{id}`
-* **Permiso:** Autenticado
-* **Respuesta:** 200 OK con el detalle del recinto o 404 Not Found.
-
----
-
-## 3. Módulo de Organizadores (`/api/v1/organizers`)
-
-### `POST /api/v1/organizers`
-* **Permiso:** `administrador`
-* **Cuerpo de la petición:**
-```json
-{
-  "razonSocial": "Productora Eventos S.A.S.",
-  "nit": "900123456-7",
-  "contacto": "contacto@productora.com",
-  "telefono": "+57 315 1234567",
-  "comision": 10.0,
-  "politicaDevolucion": "hasta_48h_antes"
-}
-```
-* **Respuesta:** 201 Created con `_id` generado.
-
-### `GET /api/v1/organizers/{id}/events`
-* **Permiso:** Autenticado
-* **Respuesta (200 OK):** Lista de eventos registrados a nombre de dicho organizador.
-
----
-
-## 4. Módulo de Eventos (`/api/v1/events`)
-
-### `POST /api/v1/events`
-* **Permiso:** `organizador` o `administrador`
-* **Cuerpo de la petición:**
-```json
-{
-  "nombre": "Noche de Comedia en Vivo",
-  "categoria": "comedia",
-  "organizadorId": "org_comedy_01",
-  "restriccionEdad": 18,
-  "atributos": {
-    "artistas": ["Comediante A", "Comediante B"],
-    "duracionMin": 120
-  },
-  "funciones": [
-    {
-      "fechaHora": "2027-01-23T20:00:00-05:00",
-      "recintoId": "rec_comedy_01",
-      "ciudad": "Bogotá",
-      "estado": "abierta",
-      "precios": {
-        "PRINCIPAL": 150000,
-        "VIP": 250000
-      }
-    }
-  ]
-}
-```
-* **Respuesta exitosa (201 Created):** Documento creado en estado `"borrador"` y `funcionId` autogenerado por cada función.
-
-### `GET /api/v1/events`
-* **Permiso:** Público
-* **Query params:** `?categoria=comedia&estado=publicado&ciudad=Bogota`
-* **Respuesta:** 200 OK con el listado de eventos disponibles.
-
-### `PATCH /api/v1/events/{id}/cancel`
-* **Permiso:** `organizador` o `administrador`
-* **Respuesta (200 OK):** Actualiza el estado a `"cancelado"`.
-
-## 5. Disponibilidad y reservas (Integrante 2)
-
-### `GET /api/v1/shows/{funcionId}/availability`
-Retorna las secciones de la función con capacidad, cupos disponibles y
-estados `libre`, `reservada` o `vendida` para puestos numerados.
-
-### `GET /api/v1/shows/{funcionId}/seats`
-Retorna las sillas numeradas y el resumen de zonas generales.
-
-### `POST /api/v1/reservations`
-Requiere autenticación. Recibe `funcionId` e `items`, donde cada silla
-numerada se indica como `seccion`, `silla` y `cantidad: 1`; una zona general
-se indica con `seccion` y `cantidad`.
-
-```json
-{
-  "funcionId": "fn_rock_01",
-  "items": [
-    { "seccion": "PLATEA", "silla": "PLATEA-A-12", "cantidad": 1 }
-  ]
-}
-```
-
-La respuesta es `201 Created` y contiene `estado: "activa"` y `expiraEn`
-diez minutos después de `creadaEn`. Redis crea el bloqueo atómico
-`lock:silla:{funcionId}:{silla}` con TTL de 600 segundos.
-
-### `GET /api/v1/reservations/{id}` y `DELETE /api/v1/reservations/{id}`
-Requieren autenticación y solo permiten consultar o cancelar la reserva de su
-propietario. La cancelación libera los bloqueos y restaura el cupo general.
-
-Las reservas activas vencen a los 10 minutos. Un trabajador periódico también
-marca reservas expiradas en MongoDB y libera sus recursos; la clave Redis expira
-el bloqueo aunque la API se reinicie.
-
-## 6. Órdenes y pagos simulados
-
-### `POST /api/v1/orders`
-
-Requiere autenticación con rol `comprador` o `administrador`. Confirma el pago
-simulado de una reserva activa y devuelve `201 Created`. El primer pago crea una
-orden; repetir exactamente la misma petición devuelve `200 OK` con la misma
-orden.
-
-```json
-{
-  "reservaId": "res_412de009",
-  "idempotencyKey": "e15-payment-001",
-  "metodoPago": "simulado"
-}
-```
-
-La clave de idempotencia se conserva en Redis como `idem:{clave}` durante
-24 horas y también existe como índice único en MongoDB. Una reserva vencida,
-pagada, inexistente o ajena al usuario devuelve un conflicto o error apropiado.
-
-### `GET /api/v1/orders/{id}`
-
-Permite consultar una orden al comprador propietario o a un administrador.
-
-### `GET /api/v1/users/{id}/orders`
-
-Permite al comprador consultar sus propias órdenes y al administrador consultar
-las órdenes de cualquier usuario.
-
-## 7. Boletas y validación de acceso
-
-Después de confirmar el pago se generan automáticamente boletas firmadas. Una
-silla numerada genera una boleta; una zona general genera una boleta por cada
-cupo comprado.
-
-Cada boleta incluye:
-
-- `_id`;
-- código aleatorio firmado con HMAC-SHA256;
-- código QR almacenado como contenido o imagen codificada;
-- orden, comprador, función, sección y silla;
-- estado `valida`, `usada`, `devuelta` o `anulada`.
-
-Endpoints disponibles:
-
-- `GET /api/v1/tickets/{id}`;
-- `GET /api/v1/tickets/mine`;
-- `POST /api/v1/tickets/validate`.
-
-La validación requiere rol `validador` o `administrador`.
-
-```json
-{
-  "codigo": "bol_xxxxxxxx.signature",
-  "puerta": "Puerta Norte"
-}
-```
-
-Una validación exitosa cambia la boleta a `usada` de forma atómica y registra
-un documento en `validaciones`. Los intentos alterados, repetidos, devueltos o
-anulados también quedan registrados.
-
-Redis protege cada entrada con `lock:validacion:{boletaId}` durante cinco
-segundos. MongoDB realiza el cambio final `valida -> usada` para que solo una
-validación concurrente pueda tener éxito.
-
-## 8. Lotes y facturas
-
-### `POST /api/v1/batches`
-
-Requiere rol `organizador` o `administrador`.
-
-Tipos admitidos:
-
-- `preventa`;
-- `ampliacion`;
-- `nueva_seccion`;
-- `nueva_funcion`.
-
-Ejemplo para ampliar una zona general:
-
-```json
-{
-  "tipo": "ampliacion",
-  "funcionId": "fn_rock_01",
-  "seccion": "ORIENTAL",
-  "cantidad": 100,
-  "precio": 80000
-}
-```
-
-La creación registra el lote en `lotes`, actualiza la capacidad general del
-recinto o crea la función solicitada, sincroniza Redis y genera una factura
-única en `facturas`.
-
-### `GET /api/v1/invoices`
-
-Retorna las facturas emitidas. Un administrador puede ver todas; un organizador
-solo puede consultar las facturas asociadas a su organizador.
-
-## 9. Devoluciones
-
-### `POST /api/v1/refunds`
-
-Permite al comprador solicitar la devolución de una de sus boletas válidas.
-
-```json
-{
-  "boletaId": "bol_xxxxxxxx",
-  "tipo": "reembolso",
-  "motivo": "No podré asistir"
-}
-```
-
-Para cambio de función se agrega `nuevaFuncionId`.
-
-La solicitud valida:
-
-- que la boleta exista y pertenezca al usuario;
-- que esté en estado `valida`;
-- que no exista una solicitud pendiente;
-- la política `sin_devolucion` o `hasta_48h_antes` del organizador.
-
-### `PATCH /api/v1/refunds/{id}/approve`
-
-Aprueba una devolución pendiente. Al aprobar:
-
-- la boleta pasa a `devuelta`;
-- se libera el bloqueo Redis de silla si existe;
-- se devuelve el cupo general en Redis;
-- la orden pasa a `reembolsada`;
-- se registra quién aprobó y cuándo.
-
-### `PATCH /api/v1/refunds/{id}/reject`
-
-Rechaza una devolución pendiente sin cambiar la boleta ni liberar inventario.
-
-```json
-{
-  "motivo": "La solicitud excedió el plazo permitido"
-}
-```
-
-## 10. Concurrencia y limitación
-
-Redis conserva los bloqueos compartidos por las dos instancias de API:
-
-- `lock:silla:{funcionId}:{silla}` con `SET NX EX 600`;
-- `cupo:{funcionId}:{seccion}` con un script Lua atómico para reservar y restaurar cupos;
-- `reserva:{reservaId}` con TTL de 600 segundos;
-- `ratelimit:{ip}:{ruta}` con una ventana configurable de 60 segundos.
-
-Al exceder `RATE_LIMIT_REQUESTS`, la API responde `429 Too Many Requests` y
-`Retry-After`. Redis es la barrera rápida distribuida; MongoDB conserva el
-estado definitivo y las reservas vencidas.
+→ `201` con la orden; repetir la misma petición → `200` con la misma orden. Las boletas se
+consultan en `GET /api/v1/tickets/mine`.

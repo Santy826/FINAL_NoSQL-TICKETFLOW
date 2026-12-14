@@ -359,3 +359,28 @@ nav .logout-button { border: 1px solid rgba(255,255,255,.35); }
 .zone-row input { min-width: 0; padding: 7px 8px; border: 1px solid #cbd5e1; border-radius: 8px; }
 .zone-row button { border: 0; border-radius: 8px; padding: 8px 10px; color: #1e3a8a; background: #dbeafe; font-weight: 700; white-space: nowrap; }
 .zone-row button:disabled, .show-builder button:disabled { opacity: .55; cursor: progress; }
+
+/* ---------- Estados de reserva ---------- */
+.status.activa { background: #dbeafe; color: #1e3a8a; }
+.status.pagada { background: #dcfce7; color: #166534; }
+.status.cancelada { background: #e2e8f0; color: #334155; }
+.status.expirada { background: #fee2e2; color: #991b1b; }
+.reservation-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.reservation-filters { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 12px 0 16px; }
+.state-chip { display: inline-flex; align-items: center; gap: 6px; padding: 6px 12px; border: 1px solid #cbd5e1; border-radius: 999px; background: #fff; color: #334155; cursor: pointer; }
+.state-chip b { min-width: 20px; padding: 1px 6px; border-radius: 999px; background: #f1f5f9; font-size: 12px; text-align: center; }
+.state-chip.on { border-color: #1e3a8a; background: #1e3a8a; color: #fff; }
+.state-chip.on b { background: rgba(255, 255, 255, .2); }
+.reservation-function-filter { display: flex; gap: 6px; margin-left: auto; }
+.reservation-function-filter input { min-height: 34px; padding: 6px 10px; border: 1px solid #cbd5e1; border-radius: 8px; }
+.reservation-card { border-left: 4px solid #cbd5e1; }
+.reservation-card.activa { border-left-color: #2563eb; }
+.reservation-card.pagada { border-left-color: #16a34a; }
+.reservation-card.expirada { border-left-color: #dc2626; }
+.reservation-dates { font-size: 13px; }
+.reservation-countdown { color: #b91c1c !important; }
+.reservation-countdown strong { font-variant-numeric: tabular-nums; }
+.reservation-buttons { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.reservation-meta { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.reserved-items { display: grid; gap: 8px; margin: 8px 0; }
+.cart-row.reserved { grid-template-columns: minmax(0, 1fr) auto; }

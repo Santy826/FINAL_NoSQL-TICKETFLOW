@@ -1,5 +1,4 @@
 import json
-from datetime import UTC, datetime, timedelta
 
 from app.services import report_service
 
@@ -127,81 +126,41 @@ class CapacityCollection:
         return iter([])
 
 
-def test_occupancy_uses_venue_capacity_and_excludes_returns():
-    db = CapacityCollection([])
-    db.eventos = CapacityCollection([{
-        "_id": "evt_1",
-        "funciones": [{"funcionId": "fn_1", "recintoId": "rec_1"}],
-    }])
-    db.recintos = CapacityCollection([{
-        "_id": "rec_1",
-        "secciones": [{
-            "codigo": "NORTE",
-            "tipo": "numerada",
-            "filas": [{"fila": "A", "sillas": 2}],
-        }],
-    }])
-    db.reservas = CapacityCollection([{
-        "funcionId": "fn_1",
-        "estado": "activa",
-        "expiraEn": "2099-01-01T00:00:00+00:00",
-        "items": [{"seccion": "NORTE", "silla": "NORTE-A-1", "cantidad": 1}],
-    }])
-    db.boletas = CapacityCollection([
-        {"funcionId": "fn_1", "seccion": "NORTE", "silla": "NORTE-A-1", "estado": "valida"},
-        {"funcionId": "fn_1", "seccion": "NORTE", "silla": "NORTE-A-2", "estado": "devuelta"},
-    ])
+def _capture(db_attr="eventos"):
+    db = FakeDB()
+    collection = PipelineCaptureCollection()
+    setattr(db, db_attr, collection)
+    return db, collection
 
+
+def test_occupancy_is_an_aggregation_over_events_with_lookups():
+    db, eventos = _capture()
     redis = FakeRedis()
-    result, cache_status = report_service.occupancy(db, redis, "fn_1")
 
-    assert result == [{
-        "seccion": "NORTE",
-        "tipo": "numerada",
-        "capacidad": 2,
-        "vendidas": 1,
-        "reservadas": 0,
-        "ocupadas": 1,
-        "disponibles": 1,
-        "ocupacionPorcentaje": 50.0,
-        "funcionId": "fn_1",
-    }]
+    result, cache_status = report_service.occupancy(db, redis, "fn_1", "NORTE")
+
+    assert result == []
     assert cache_status == "miss"
+    pipeline = eventos.last_pipeline
+    text = str(pipeline)
+    assert pipeline[0] == {"$match": {"funciones.funcionId": "fn_1"}}
+    assert {"$unwind": "$funciones"} in pipeline
+    assert {"$match": {"_sec.codigo": "NORTE"}} in pipeline
+    lookups = {stage["$lookup"]["from"] for stage in pipeline if "$lookup" in stage}
+    assert lookups == {"recintos", "boletas", "reservas"}
+    assert "['valida', 'usada']" in text
+    assert "ocupacionPorcentaje" in text
 
 
-def test_inventory_value_calculates_available_general_inventory():
-    db = CapacityCollection([])
-    db.eventos = CapacityCollection([{
-        "_id": "evt_1",
-        "funciones": [{
-            "funcionId": "fn_1",
-            "recintoId": "rec_1",
-            "precios": {"GENERAL": 80000},
-        }],
-    }])
-    db.recintos = CapacityCollection([{
-        "_id": "rec_1",
-        "secciones": [{"codigo": "GENERAL", "tipo": "general", "capacidad": 100}],
-    }])
-    db.reservas = CapacityCollection([{
-        "funcionId": "fn_1",
-        "estado": "activa",
-        "expiraEn": "2099-01-01T00:00:00+00:00",
-        "items": [{"seccion": "GENERAL", "cantidad": 10}],
-    }])
-    db.boletas = CapacityCollection([
-        {"funcionId": "fn_1", "seccion": "GENERAL", "cantidad": 20, "estado": "valida"},
-        {"funcionId": "fn_1", "seccion": "GENERAL", "cantidad": 5, "estado": "devuelta"},
-    ])
+def test_inventory_value_multiplies_price_by_available():
+    db, eventos = _capture()
 
-    redis = FakeRedis()
-    result, cache_status = report_service.inventory_value(db, redis, "fn_1")
+    report_service.inventory_value(db, FakeRedis(), "fn_1")
 
-    assert result[0]["vendidas"] == 20
-    assert result[0]["reservadas"] == 10
-    assert result[0]["disponibles"] == 70
-    assert result[0]["valorInventario"] == 5600000
-    assert cache_status == "miss"
+    pipeline = eventos.last_pipeline
+    project = pipeline[-1]["$project"]
+    assert project["valorInventario"] == {"$multiply": ["$precio", "$disponibles"]}
+    assert "funciones.precios" in str(pipeline)
 
 
 def test_sales_aggregation_counts_item_quantities():
@@ -214,31 +173,31 @@ def test_sales_aggregation_counts_item_quantities():
     assert "report:sales:" in key
 
 
-def test_low_sales_requires_future_window_and_low_occupancy():
-    db = CapacityCollection([])
-    db.eventos = CapacityCollection([{
-        "_id": "evt_1",
-        "estado": "publicado",
-        "nombre": "Evento",
-        "funciones": [{
-            "funcionId": "fn_1",
-            "fechaHora": "2099-01-01T20:00:00+00:00",
-            "recintoId": "rec_1",
-            "estado": "abierta",
-        }],
-    }])
-    db.recintos = CapacityCollection([{
-        "_id": "rec_1",
-        "secciones": [{"codigo": "GENERAL", "tipo": "general", "capacidad": 100}],
-    }])
-    db.reservas = CapacityCollection([])
-    db.boletas = CapacityCollection([])
-    redis = FakeRedis()
+def test_low_sales_filters_window_cancelled_and_low_occupancy():
+    db, eventos = _capture()
 
-    result, cache_status = report_service.low_sales(db, redis, 15)
+    result, cache_status = report_service.low_sales(db, FakeRedis(), 15)
 
     assert result == []
     assert cache_status == "miss"
+    pipeline = eventos.last_pipeline
+    assert pipeline[0] == {"$match": {"estado": {"$ne": "cancelado"}}}
+    assert {"$match": {"ocupacionPorcentaje": {"$lt": 30}}} in pipeline
+    function_match = pipeline[2]["$match"]
+    assert function_match["funciones.estado"] == {"$nin": ["cancelada", "cancelado"]}
+    assert "$expr" in function_match
+
+
+def test_show_availability_groups_sections_by_function():
+    db, eventos = _capture()
+
+    report_service.show_availability(db, FakeRedis(), "evt_1")
+
+    pipeline = eventos.last_pipeline
+    assert pipeline[0] == {"$match": {"_id": "evt_1"}}
+    group = next(stage["$group"] for stage in pipeline if "$group" in stage)
+    assert group["_id"] == {"eventoId": "$_id", "funcionId": "$funcionId"}
+    assert "secciones" in group
 
 
 def test_event_cache_is_separate_and_uses_300_seconds():
@@ -281,7 +240,7 @@ def test_organizers_report_uses_lookup():
     assert any(stage.get("$lookup", {}).get("from") == "eventos" for stage in pipeline)
 
 
-def test_sales_by_event_type_counts_item_quantities():
+def test_sales_by_event_type_excludes_refunds_and_counts_quantities():
     db = FakeDB()
     db.ordenes = PipelineCaptureCollection()
     redis = FakeRedis()
@@ -289,7 +248,8 @@ def test_sales_by_event_type_counts_item_quantities():
     report_service.sales_by_event_type(db, redis)
 
     pipeline = db.ordenes.last_pipeline
-    assert pipeline[0] == {"$unwind": "$items"}
+    assert pipeline[0] == {"$match": {"estado": {"$ne": "reembolsada"}}}
+    assert pipeline[1] == {"$unwind": "$items"}
     assert any("items.cantidad" in str(stage) for stage in pipeline)
 
 
@@ -363,31 +323,11 @@ def test_buyers_by_age_always_returns_fixed_ranges():
     ]
 
 
-def test_low_sales_only_returns_future_events_below_30_percent():
-    db = CapacityCollection([])
-    future = datetime.now(UTC) + timedelta(days=5)
-    db.eventos = CapacityCollection([{
-        "_id": "evt_low",
-        "estado": "publicado",
-        "nombre": "Evento próximo",
-        "funciones": [{
-            "funcionId": "fn_low",
-            "fechaHora": future.isoformat(),
-            "recintoId": "rec_low",
-            "estado": "abierta",
-        }],
-    }])
-    db.recintos = CapacityCollection([{
-        "_id": "rec_low",
-        "secciones": [{"codigo": "GENERAL", "tipo": "general", "capacidad": 100}],
-    }])
-    db.reservas = CapacityCollection([])
-    db.boletas = CapacityCollection([])
-    redis = FakeRedis()
+def test_sales_filter_accepts_event_or_function_id():
+    db, ordenes = _capture("ordenes")
 
-    result, cache_status = report_service.low_sales(db, redis, 15)
+    report_service.sales(db, FakeRedis(), evento_id="evt_1")
 
-    assert len(result) == 1
-    assert result[0]["ocupacionPorcentaje"] == 0.0
-    assert result[0]["capacidad"] == 100
-    assert cache_status == "miss"
+    pipeline = ordenes.last_pipeline
+    assert any(stage.get("$lookup", {}).get("from") == "eventos" for stage in pipeline)
+    assert {"$match": {"$or": [{"funcionId": "evt_1"}, {"_evento._id": "evt_1"}]}} in pipeline

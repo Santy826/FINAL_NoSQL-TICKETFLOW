@@ -166,3 +166,113 @@ def test_cancelar_evento_ok(client, mock_db, org_user):
     response = client.patch("/api/v1/events/evt_001/cancel")
     assert response.status_code == 200
     assert response.json()["estado"] == "cancelado"
+
+
+class DictRedis:
+    """Redis mínimo en memoria para probar caché e invalidación."""
+
+    def __init__(self):
+        self.values = {}
+        self.ttls = {}
+
+    def get(self, key):
+        return self.values.get(key)
+
+    def set(self, key, value, ex=None, **kwargs):
+        self.values[key] = value
+        self.ttls[key] = ex
+        return True
+
+    def scan_iter(self, match=None):
+        prefix = (match or "*").rstrip("*")
+        return iter([key for key in list(self.values) if key.startswith(prefix)])
+
+    def delete(self, *keys):
+        for key in keys:
+            self.values.pop(key, None)
+
+    def eval(self, *args, **kwargs):
+        return 1
+
+
+@pytest.fixture
+def cache_redis():
+    from app.api.dependencies import _get_optional_redis
+
+    redis = DictRedis()
+    app.dependency_overrides[_get_optional_redis] = lambda: redis
+    return redis
+
+
+def test_listar_eventos_usa_cache_redis_con_ttl(client, mock_db, cache_redis):
+    mock_db.eventos.find.return_value = [{"_id": "evt_1", "nombre": "Rock", "estado": "publicado"}]
+
+    first = client.get("/api/v1/events?estado=publicado")
+    second = client.get("/api/v1/events?estado=publicado")
+
+    assert first.headers["X-Cache"] == "miss"
+    assert second.headers["X-Cache"] == "hit"
+    assert first.json() == second.json() == [{"_id": "evt_1", "nombre": "Rock", "estado": "publicado"}]
+    assert mock_db.eventos.find.call_count == 1
+    assert cache_redis.ttls == {"event:list:estado=publicado": 300}
+
+
+def test_detalle_evento_usa_cache_y_no_memoriza_404(client, mock_db, cache_redis):
+    mock_db.eventos.find_one.return_value = None
+    assert client.get("/api/v1/events/evt_x").status_code == 404
+    assert cache_redis.values == {}
+
+    mock_db.eventos.find_one.return_value = {"_id": "evt_1", "nombre": "Rock"}
+    first = client.get("/api/v1/events/evt_1")
+    second = client.get("/api/v1/events/evt_1")
+
+    assert first.headers["X-Cache"] == "miss"
+    assert second.headers["X-Cache"] == "hit"
+    assert second.json()["nombre"] == "Rock"
+    assert cache_redis.ttls["event:detail:evt_1"] == 300
+
+
+@pytest.mark.parametrize("method,path,body", [
+    ("patch", "/api/v1/events/evt_1", {"nombre": "Nuevo nombre"}),
+    ("patch", "/api/v1/events/evt_1/cancel", None),
+    ("patch", "/api/v1/events/evt_1/publish", None),
+])
+def test_cambios_de_evento_invalidan_cache(client, mock_db, org_user, cache_redis, method, path, body):
+    app.dependency_overrides[get_current_user] = lambda: org_user
+    cache_redis.set("event:list:", "[]", ex=300)
+    cache_redis.set("event:detail:evt_1", "{}", ex=300)
+    cache_redis.set("report:occupancy:", "[]", ex=300)
+    mock_db.eventos.find_one_and_update.return_value = {"_id": "evt_1", "nombre": "x", "estado": "publicado"}
+
+    response = getattr(client, method)(path, json=body)
+
+    assert response.status_code == 200
+    assert cache_redis.values == {}
+
+
+def test_crear_evento_invalida_cache(client, mock_db, org_user, cache_redis):
+    app.dependency_overrides[get_current_user] = lambda: org_user
+    cache_redis.set("event:list:", "[]", ex=300)
+    mock_db.organizadores.find_one.return_value = {"_id": "org_01"}
+
+    response = client.post("/api/v1/events", json={
+        "nombre": "Nuevo", "categoria": "teatro", "organizadorId": "org_01",
+    })
+
+    assert response.status_code == 201
+    assert cache_redis.values == {}
+
+
+def test_venta_invalida_cache_de_eventos_y_reportes():
+    from app.services import report_service
+
+    redis = DictRedis()
+    redis.set("event:list:", "[]", ex=300)
+    redis.set("event:detail:evt_1", "{}", ex=300)
+    redis.set("report:sales:", "[]", ex=300)
+    redis.set("sesion:abc", "usuario", ex=1800)
+
+    removed = report_service.invalidate(None, redis)
+
+    assert removed == 3
+    assert list(redis.values) == ["sesion:abc"]
