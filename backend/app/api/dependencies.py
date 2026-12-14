@@ -22,6 +22,11 @@ def _get_redis():
     return r
 
 
+def _get_optional_redis():
+    """Redis opcional: la caché no debe tumbar endpoints públicos si Redis cae."""
+    return get_redis()
+
+
 def get_current_user(
     credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(security)] = None,
     db=Depends(_get_db),
@@ -81,4 +86,5 @@ def require_role(*roles: str):
 
 DbDep = Annotated[object, Depends(_get_db)]
 RedisDep = Annotated[object, Depends(_get_redis)]
+OptionalRedisDep = Annotated[object | None, Depends(_get_optional_redis)]
 CurrentUser = Annotated[dict, Depends(get_current_user)]

@@ -65,6 +65,14 @@ export const api = {
     }),
   getReservation: (reservationId) =>
     request(`/api/v1/reservations/${reservationId}`),
+  listReservations: (filters = {}) => {
+    const params = new URLSearchParams();
+    Object.entries(filters).forEach(([key, value]) => {
+      if (value !== "" && value !== null && value !== undefined) params.set(key, value);
+    });
+    const suffix = params.toString() ? `?${params}` : "";
+    return request(`/api/v1/reservations${suffix}`);
+  },
   mineTickets: () => request("/api/v1/tickets/mine"),
   report: (name, filters = {}) => {
     const params = new URLSearchParams();

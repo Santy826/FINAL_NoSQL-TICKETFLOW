@@ -365,11 +365,12 @@ def cancel(db, redis_cli, reservation_id: str, user_id: str) -> dict:
     return updated
 
 
-def expire_active_reservations(db, redis_cli) -> int:
+def _expire_due(db, redis_cli, match: dict | None = None) -> int:
+    """Marca como expiradas las reservas activas vencidas y libera sus cupos."""
     now = _iso(_now())
-    expired = list(db.reservas.find({"estado": "activa", "expiraEn": {"$lte": now}}))
+    query = {**(match or {}), "estado": "activa", "expiraEn": {"$lte": now}}
     count = 0
-    for reservation in expired:
+    for reservation in list(db.reservas.find(query)):
         updated = db.reservas.find_one_and_update(
             {"_id": reservation["_id"], "estado": "activa"},
             {"$set": {"estado": "expirada"}},
@@ -385,3 +386,91 @@ def expire_active_reservations(db, redis_cli) -> int:
         except Exception:
             pass
     return count
+
+
+def expire_active_reservations(db, redis_cli) -> int:
+    return _expire_due(db, redis_cli)
+
+
+RESERVATION_STATES = ("activa", "pagada", "cancelada", "expirada")
+STAFF_ROLES = ("administrador", "organizador")
+LIST_LIMIT = 200
+
+
+def _organizer_function_ids(db, organizer_id: str | None) -> list[str]:
+    if not organizer_id:
+        return []
+    return [
+        show["funcionId"]
+        for event in db.eventos.find({"organizadorId": organizer_id}, {"funciones.funcionId": 1})
+        for show in event.get("funciones", [])
+        if show.get("funcionId")
+    ]
+
+
+def list_reservations(
+    db,
+    redis_cli,
+    user: dict,
+    alcance: str = "mias",
+    estado: str | None = None,
+    funcion_id: str | None = None,
+) -> list[dict]:
+    """Lista reservas con su estado actual.
+
+    - ``alcance="mias"``: las del usuario autenticado (cualquier rol).
+    - ``alcance="todas"``: administrador ve todas; organizador, las de sus eventos.
+    """
+    if estado and estado not in RESERVATION_STATES:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Estado de reserva no válido")
+
+    match: dict = {}
+    if alcance == "todas":
+        if user.get("rol") not in STAFF_ROLES:
+            raise HTTPException(status.HTTP_403_FORBIDDEN, "Se requiere rol: administrador, organizador")
+        if user.get("rol") == "organizador":
+            allowed = _organizer_function_ids(db, user.get("organizadorId"))
+            if funcion_id and funcion_id not in allowed:
+                return []
+            match["funcionId"] = {"$in": allowed}
+    else:
+        match["usuarioId"] = user["_id"]
+    if funcion_id:
+        match["funcionId"] = funcion_id
+
+    # El estado mostrado debe ser el real: las vencidas pasan a "expirada" ya.
+    _expire_due(db, redis_cli, match)
+
+    if estado:
+        match["estado"] = estado
+    pipeline = [
+        {"$match": match},
+        {"$sort": {"creadaEn": -1}},
+        {"$limit": LIST_LIMIT},
+        {"$lookup": {
+            "from": "eventos",
+            "let": {"f": "$funcionId"},
+            "pipeline": [
+                {"$match": {"$expr": {"$in": ["$$f", {"$ifNull": ["$funciones.funcionId", []]}]}}},
+                {"$project": {
+                    "nombre": 1,
+                    "funcion": {"$first": {"$filter": {
+                        "input": "$funciones",
+                        "as": "fn",
+                        "cond": {"$eq": ["$$fn.funcionId", "$$f"]},
+                    }}},
+                }},
+            ],
+            "as": "_evento",
+        }},
+        {"$set": {"_evento": {"$first": "$_evento"}}},
+        {"$set": {
+            "eventoId": "$_evento._id",
+            "eventoNombre": "$_evento.nombre",
+            "fechaHora": "$_evento.funcion.fechaHora",
+            "ciudad": "$_evento.funcion.ciudad",
+            "precios": "$_evento.funcion.precios",
+        }},
+        {"$unset": "_evento"},
+    ]
+    return list(db.reservas.aggregate(pipeline))

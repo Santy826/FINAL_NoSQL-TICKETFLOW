@@ -2,8 +2,10 @@ import * as React from "react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "./services/api";
 import AdminPanel from "./components/AdminPanel";
+import ReservationsPanel from "./components/ReservationsPanel";
 import SeatMap from "./components/SeatMap/SeatMap";
 import { cartSummary, formatMoney, parseSeatLabel, secondsUntil } from "./utils/cart";
+import { latestActiveReservation, reservationItemsToCart } from "./utils/reservations";
 import { dedupePublishedEvents, REPORT_LABELS, resolveSaleEvent } from "./utils/ui";
 
 const REPORTS = REPORT_LABELS;
@@ -56,6 +58,20 @@ function formatTicketDate(value) {
     dateStyle: "medium",
     timeStyle: "short",
   });
+}
+
+function cartItemDetails(item) {
+  const label = item.silla ? parseSeatLabel(item.silla, item.seccion) : null;
+  return (
+    <div>
+      <strong>{item.etiqueta || item.silla}</strong>
+      {label && (label.mesa !== "-"
+        ? <small>Sección {label.seccion} · mesa {label.mesa}</small>
+        : <small>Sección {label.seccion} · fila {label.fila} · silla {label.numero}</small>)}
+      {!item.silla && <small>{item.cantidad} cupo(s) · {formatMoney(item.precioUnitario)} c/u</small>}
+      {item.silla && <small>{formatMoney(item.precioUnitario)} c/u</small>}
+    </div>
+  );
 }
 
 function userIdFromToken(token) {
@@ -349,6 +365,16 @@ export default function App() {
     }
   }
 
+  /** Retoma una reserva activa: carga su función, el mapa y el carrito con sus ítems. */
+  async function resumeReservation(target, { switchTab = true } = {}) {
+    if (!target) return;
+    if (switchTab) setTab("eventos");
+    await chooseShow(target.funcionId);
+    setReservation(target);
+    setCart(reservationItemsToCart(target, target.precios || {}));
+    setMessage(`Retomaste la reserva ${target._id}. Completa el pago antes de que venza.`);
+  }
+
   async function pay() {
     if (!reservation) return;
     const key = `front-${crypto.randomUUID()}`;
@@ -480,6 +506,20 @@ export default function App() {
     if (tab === "boletas" && token) loadTickets();
   }, [tab, token]);
 
+  // Al recargar la página o iniciar sesión se recupera la reserva activa vigente,
+  // para que el temporizador y el carrito no se pierdan.
+  useEffect(() => {
+    if (!token || reservation) return;
+    let cancelled = false;
+    api.listReservations({ estado: "activa" })
+      .then(({ data }) => {
+        const active = latestActiveReservation(Array.isArray(data) ? data : []);
+        if (!cancelled && active) resumeReservation(active, { switchTab: false });
+      })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, [token]); // eslint-disable-line react-hooks/exhaustive-deps
+
   useEffect(() => {
     if (tab === "ventas" && token && userId) loadSales();
   }, [tab, token, userId]);
@@ -527,6 +567,7 @@ export default function App() {
           {[
             ["eventos", "Eventos"],
             ["boletas", "Mis boletas"],
+            ...(token ? [["reservas", "Reservas"]] : []),
             ...(token ? [["ventas", "Ventas"]] : []),
             ["reportes", "Reportes"],
             ...(token ? [["administracion", "Administración"]] : []),
@@ -622,8 +663,25 @@ export default function App() {
             <h2>Carrito</h2>
             {reservation ? (
               <>
-                <div className="timer">{timer}</div>
-                <p>Reserva {reservation._id}</p>
+                <div className="timer" aria-live="polite">{timer}</div>
+                <p className="reservation-meta">
+                  Reserva {reservation._id}
+                  <span className="status reservation-status activa">Activa</span>
+                </p>
+                <div className="reserved-items">
+                  {cart.map((item) => (
+                    <div className="cart-row reserved" key={item.silla || `${item.seccion}-general`}>
+                      {cartItemDetails(item)}
+                      <div className="cart-line-total">{formatMoney(item.precioUnitario * (item.silla ? 1 : item.cantidad))}</div>
+                    </div>
+                  ))}
+                </div>
+                {!!cart.length && (
+                  <div className="cart-summary">
+                    <span>{cartTotals.quantity} entrada(s) reservada(s)</span>
+                    <strong>{formatMoney(cartTotals.subtotal)}</strong>
+                  </div>
+                )}
                 <button onClick={pay} disabled={remaining <= 0}>Confirmar pago simulado</button>
                 <button className="secondary" onClick={cancelReservation}>Cancelar reserva</button>
               </>
@@ -631,17 +689,7 @@ export default function App() {
               <>
                 {cart.map((item) => (
                   <div className="cart-row" key={item.silla || `${item.seccion}-general`}>
-                    <div>
-                      <strong>{item.etiqueta || item.silla}</strong>
-                      {item.silla && (() => {
-                        const label = parseSeatLabel(item.silla, item.seccion);
-                        return label.mesa !== "-"
-                          ? <small>Sección {label.seccion} · mesa {label.mesa}</small>
-                          : <small>Sección {label.seccion} · fila {label.fila} · silla {label.numero}</small>;
-                      })()}
-                      {!item.silla && <small>{item.cantidad} cupo(s) · {formatMoney(item.precioUnitario)} c/u</small>}
-                      {item.silla && <small>{formatMoney(item.precioUnitario)} c/u</small>}
-                    </div>
+                    {cartItemDetails(item)}
                     <div className="cart-line-total">{formatMoney(item.precioUnitario * (item.silla ? 1 : item.cantidad))}</div>
                     <button onClick={() => setCart((current) =>
                       item.silla
@@ -742,6 +790,17 @@ export default function App() {
             </>
           )}
         </section>
+      )}
+
+      {tab === "reservas" && token && (
+        <ReservationsPanel
+          role={role}
+          userId={userId}
+          onResume={resumeReservation}
+          onGoTickets={() => setTab("boletas")}
+          onMessage={setMessage}
+          onRequestError={requestError}
+        />
       )}
 
       {tab === "ventas" && (

@@ -1,5 +1,12 @@
 from fastapi import HTTPException, status
 from app.repositories import event_repo, organizer_repo, venue_repo
+from app.services import report_service
+
+
+def _invalidar_cache(db, redis_cli) -> None:
+    """Un cambio en eventos vuelve obsoletos el listado, el detalle y los reportes."""
+    if redis_cli is not None:
+        report_service.invalidate(db, redis_cli)
 
 
 def _validar_organizador(db, organizer_id: str):
@@ -37,11 +44,13 @@ def _validar_recintos_funciones(db, funciones: list[dict]):
             )
 
 
-def crear_evento(db, data: dict) -> dict:
+def crear_evento(db, data: dict, redis_cli=None) -> dict:
     _validar_organizador(db, data["organizadorId"])
     if data.get("funciones"):
         _validar_recintos_funciones(db, data["funciones"])
-    return event_repo.insert(db, data)
+    created = event_repo.insert(db, data)
+    _invalidar_cache(db, redis_cli)
+    return created
 
 
 def listar_eventos(
@@ -49,7 +58,9 @@ def listar_eventos(
     categoria: str | None = None,
     estado: str | None = None,
     ciudad: str | None = None,
-):
+    redis_cli=None,
+) -> tuple[list, str]:
+    """Listado de eventos con caché Redis (clave event:list:{filtros}, TTL 5 min)."""
     filtros = {}
     if categoria:
         filtros["categoria"] = categoria
@@ -57,8 +68,7 @@ def listar_eventos(
         filtros["estado"] = estado
     if ciudad:
         filtros["funciones.ciudad"] = ciudad
-    events = event_repo.find_all(db, filtros)
-    return events
+    return report_service.get_cached_events(db, redis_cli, filtros)
 
 
 def obtener_evento(db, event_id: str):
@@ -71,37 +81,45 @@ def obtener_evento(db, event_id: str):
     return evento
 
 
-def actualizar_evento(db, event_id: str, data: dict):
+def obtener_evento_cache(db, event_id: str, redis_cli=None) -> tuple[dict, str]:
+    """Detalle de evento con caché Redis (clave event:detail:{id}, TTL 5 min)."""
+    return report_service.get_cached_event(db, redis_cli, event_id)
+
+
+def actualizar_evento(db, event_id: str, data: dict, redis_cli=None):
     result = event_repo.update(db, event_id, data)
     if not result:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Evento no encontrado",
         )
+    _invalidar_cache(db, redis_cli)
     return result
 
 
-def cancelar_evento(db, event_id: str):
+def cancelar_evento(db, event_id: str, redis_cli=None):
     result = event_repo.cancel(db, event_id)
     if not result:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Evento no encontrado o ya cancelado",
         )
+    _invalidar_cache(db, redis_cli)
     return result
 
 
-def publicar_evento(db, event_id: str):
+def publicar_evento(db, event_id: str, redis_cli=None):
     result = event_repo.update(db, event_id, {"estado": "publicado"})
     if not result:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Evento no encontrado",
         )
+    _invalidar_cache(db, redis_cli)
     return result
 
 
-def agregar_funciones(db, event_id: str, funciones: list[dict]):
+def agregar_funciones(db, event_id: str, funciones: list[dict], redis_cli=None):
     obtener_evento(db, event_id)
     _validar_recintos_funciones(db, funciones)
     for func in funciones:
@@ -113,4 +131,5 @@ def agregar_funciones(db, event_id: str, funciones: list[dict]):
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Evento no encontrado",
         )
+    _invalidar_cache(db, redis_cli)
     return result

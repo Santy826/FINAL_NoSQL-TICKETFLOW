@@ -1,5 +1,8 @@
 import os
 import socket
+import sys
+from pathlib import Path
+
 from pymongo import MongoClient
 from passlib.context import CryptContext
 
@@ -12,6 +15,28 @@ if not MONGO_URI:
         MONGO_URI = "mongodb://localhost:27017"
 
 MONGO_DB = os.getenv("MONGO_DATABASE", "ticketflow")
+
+
+def _create_api_indexes(db) -> None:
+    """Crea los índices con la misma definición que la API (app/core/database.py).
+
+    Antes el seed declaraba su propia versión del índice único de boletas y,
+    como la API ya lo había creado con otro filtro, MongoDB respondía
+    IndexKeySpecsConflict. Reutilizar create_indexes() evita esa duplicidad.
+    """
+    root = Path(__file__).resolve().parent.parent
+    for candidate in (root, root / "backend"):
+        if (candidate / "app" / "core" / "database.py").is_file():
+            sys.path.insert(0, str(candidate))
+            break
+    from app.core import database
+
+    previous = database.db
+    database.db = db
+    try:
+        database.create_indexes()
+    finally:
+        database.db = previous
 
 
 def seed():
@@ -204,20 +229,8 @@ def seed():
     db.usuarios.insert_one(admin)
     print("Usuario administrador creado (admin@ticketflow.com)")
 
-    db.usuarios.create_index("correo", unique=True)
-    db.eventos.create_index([("estado", 1), ("categoria", 1), ("funciones.fechaHora", 1)])
-    db.ordenes.create_index(
-        "idempotencyKey",
-        unique=True,
-        partialFilterExpression={"idempotencyKey": {"$exists": True}},
-    )
-    db.boletas.create_index(
-        [("funcionId", 1), ("silla", 1)],
-        unique=True,
-        partialFilterExpression={"estado": "valida"},
-    )
-    db.boletas.create_index("codigo", unique=True)
-    print("Indices creados")
+    _create_api_indexes(db)
+    print("Indices creados (los mismos que crea la API al arrancar)")
 
     print("Seed completado.")
     client.close()

@@ -4,7 +4,9 @@ import json
 from datetime import UTC, datetime, timedelta
 from urllib.parse import urlencode
 
+from bson import ObjectId
 from fastapi import HTTPException, status
+from fastapi.encoders import jsonable_encoder
 
 
 REPORT_CACHE_TTL_SECONDS = 300
@@ -16,37 +18,49 @@ def _cache_key(name: str, filters: dict) -> str:
     return f"report:{name}:{urlencode(clean)}"
 
 
-def execute(db, redis_cli, name: str, filters: dict, pipeline: list[dict]) -> tuple[list | dict, str]:
-    key = _cache_key(name, filters)
+def cached_json(redis_cli, key: str, ttl: int, compute) -> tuple:
+    """Patrón cache-aside: busca en Redis; si no está, calcula y guarda con TTL.
+
+    Devuelve (datos, "hit" | "miss"). Si Redis no está disponible, calcula
+    directamente desde MongoDB. El resultado se normaliza a JSON para que
+    un "hit" y un "miss" respondan exactamente igual.
+    """
     try:
-        cached = redis_cli.get(key)
+        cached = redis_cli.get(key) if redis_cli is not None else None
     except Exception:
         cached = None
-    if cached:
+    if isinstance(cached, (str, bytes, bytearray)) and cached:
         try:
             return json.loads(cached), "hit"
-        except json.JSONDecodeError:
+        except ValueError:
             pass
 
-    try:
-        collection = getattr(db, name_to_collection(name))
-        result = list(collection.aggregate(pipeline))
-    except AttributeError:
-        raise HTTPException(
-            status.HTTP_503_SERVICE_UNAVAILABLE,
-            "Base de datos no disponible",
-        )
-
-    try:
-        redis_cli.set(key, json.dumps(result, default=str), ex=REPORT_CACHE_TTL_SECONDS)
-    except Exception:
-        pass
+    result = jsonable_encoder(compute(), custom_encoder={ObjectId: str})
+    if redis_cli is not None:
+        try:
+            redis_cli.set(key, json.dumps(result, default=str), ex=ttl)
+        except Exception:
+            pass
     return result, "miss"
+
+
+def execute(db, redis_cli, name: str, filters: dict, pipeline: list[dict]) -> tuple[list | dict, str]:
+    def compute():
+        try:
+            collection = getattr(db, name_to_collection(name))
+            return list(collection.aggregate(pipeline))
+        except AttributeError:
+            raise HTTPException(
+                status.HTTP_503_SERVICE_UNAVAILABLE,
+                "Base de datos no disponible",
+            )
+
+    return cached_json(redis_cli, _cache_key(name, filters), REPORT_CACHE_TTL_SECONDS, compute)
 
 
 def name_to_collection(name: str) -> str:
     collections = {
-        "occupancy": "boletas",
+        "occupancy": "eventos",
         "inventory-value": "eventos",
         "sales": "ordenes",
         "organizers": "organizadores",
@@ -79,247 +93,348 @@ def invalidate(db, redis_cli, pattern: str = "report:*") -> int:
         return 0
 
 
-def _parse_iso(value) -> datetime | None:
-    if isinstance(value, datetime):
-        return value if value.tzinfo else value.replace(tzinfo=UTC)
-    if not value:
-        return None
-    try:
-        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-        return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
-    except (TypeError, ValueError):
-        return None
+def _to_date(expr) -> dict:
+    return {"$convert": {"input": expr, "to": "date", "onError": None, "onNull": None}}
 
 
-def _seat_ids(section: dict) -> list[str]:
-    code = section["codigo"]
-    if section.get("tipo") == "numerada":
-        return [
-            f"{code}-{row['fila']}-{number}"
-            for row in section.get("filas", [])
-            for number in range(1, int(row.get("sillas", 0)) + 1)
-        ]
-    if section.get("tipo") == "mesa":
-        return [
-            f"{code}-{table['mesa']}"
-            for table in section.get("mesas", [])
-        ]
-    return []
+def _has_seat(expr) -> dict:
+    return {"$and": [{"$eq": [{"$type": expr}, "string"]}, {"$ne": [expr, ""]}]}
 
 
-def _section_capacity(section: dict) -> int:
-    seats = _seat_ids(section)
-    if seats:
-        if section.get("tipo") == "numerada":
-            return len(seats)
-        if section.get("tipo") == "mesa":
-            return sum(int(table.get("capacidad", 0)) for table in section.get("mesas", []))
-    return int(section.get("capacidad", 0))
+def _quantity(expr) -> dict:
+    return {"$toInt": {"$ifNull": [expr, 1]}}
 
 
-def _cached_compute(db, redis_cli, name: str, filters: dict, compute):
-    key = _cache_key(name, filters)
-    try:
-        cached = redis_cli.get(key)
-    except Exception:
-        cached = None
-    if cached:
-        try:
-            return json.loads(cached), "hit"
-        except json.JSONDecodeError:
-            pass
-    result = compute()
-    try:
-        redis_cli.set(key, json.dumps(result, default=str), ex=REPORT_CACHE_TTL_SECONDS)
-    except Exception:
-        pass
-    return result, "miss"
+def _table_capacity_sum(ids_expr) -> dict:
+    return {"$sum": {"$map": {
+        "input": {"$filter": {
+            "input": "$_capMesas",
+            "as": "m",
+            "cond": {"$in": ["$$m.k", ids_expr]},
+        }},
+        "as": "m",
+        "in": "$$m.v",
+    }}}
+
+
+def _section_usage_stages(now: datetime) -> list[dict]:
+    """Calcula capacidad, vendidas, reservadas y disponibles de cada sección.
+
+    Espera documentos con ``funcionId`` y ``_sec`` (la sección del recinto).
+    Cruza con ``boletas`` (válidas o usadas) y ``reservas`` activas no expiradas.
+    """
+    codigo = "$_sec.codigo"
+    expira = _to_date("$expiraEn")
+    return [
+        {"$set": {
+            "_sillas": {"$switch": {
+                "branches": [
+                    {
+                        "case": {"$eq": ["$_sec.tipo", "numerada"]},
+                        "then": {"$reduce": {
+                            "input": {"$ifNull": ["$_sec.filas", []]},
+                            "initialValue": [],
+                            "in": {"$concatArrays": ["$$value", {"$map": {
+                                "input": {"$range": [1, {"$add": [
+                                    {"$toInt": {"$ifNull": ["$$this.sillas", 0]}}, 1,
+                                ]}]},
+                                "as": "n",
+                                "in": {"$concat": [
+                                    codigo, "-", {"$toString": "$$this.fila"},
+                                    "-", {"$toString": "$$n"},
+                                ]},
+                            }}]},
+                        }},
+                    },
+                    {
+                        "case": {"$eq": ["$_sec.tipo", "mesa"]},
+                        "then": {"$map": {
+                            "input": {"$ifNull": ["$_sec.mesas", []]},
+                            "as": "m",
+                            "in": {"$concat": [codigo, "-", {"$toString": "$$m.mesa"}]},
+                        }},
+                    },
+                ],
+                "default": [],
+            }},
+            "_capMesas": {"$map": {
+                "input": {"$ifNull": ["$_sec.mesas", []]},
+                "as": "m",
+                "in": {
+                    "k": {"$concat": [codigo, "-", {"$toString": "$$m.mesa"}]},
+                    "v": {"$toInt": {"$ifNull": ["$$m.capacidad", 0]}},
+                },
+            }},
+        }},
+        {"$lookup": {
+            "from": "boletas",
+            "let": {"f": "$funcionId", "s": codigo},
+            "pipeline": [
+                {"$match": {"$expr": {"$and": [
+                    {"$eq": ["$funcionId", "$$f"]},
+                    {"$eq": ["$seccion", "$$s"]},
+                    {"$in": ["$estado", ["valida", "usada"]]},
+                ]}}},
+                {"$project": {"_id": 0, "silla": 1, "cantidad": 1}},
+            ],
+            "as": "_boletas",
+        }},
+        {"$lookup": {
+            "from": "reservas",
+            "let": {"f": "$funcionId", "s": codigo},
+            "pipeline": [
+                {"$match": {"$expr": {"$and": [
+                    {"$eq": ["$funcionId", "$$f"]},
+                    {"$eq": ["$estado", "activa"]},
+                    {"$or": [{"$eq": [expira, None]}, {"$gt": [expira, now]}]},
+                ]}}},
+                {"$unwind": "$items"},
+                {"$replaceWith": "$items"},
+                {"$match": {"$expr": {"$eq": ["$seccion", "$$s"]}}},
+                {"$project": {"_id": 0, "silla": 1, "cantidad": 1}},
+            ],
+            "as": "_reservas",
+        }},
+        {"$set": {
+            "_tieneSillas": {"$gt": [{"$size": "$_sillas"}, 0]},
+            "_vendSillasTodas": {"$setUnion": [{"$map": {
+                "input": {"$filter": {"input": "$_boletas", "as": "b", "cond": _has_seat("$$b.silla")}},
+                "as": "b",
+                "in": "$$b.silla",
+            }}]},
+            "_resSillasTodas": {"$setUnion": [{"$map": {
+                "input": {"$filter": {"input": "$_reservas", "as": "r", "cond": _has_seat("$$r.silla")}},
+                "as": "r",
+                "in": "$$r.silla",
+            }}]},
+            "_vendGeneral": {"$sum": {"$map": {
+                "input": {"$filter": {"input": "$_boletas", "as": "b", "cond": {"$not": [_has_seat("$$b.silla")]}}},
+                "as": "b",
+                "in": _quantity("$$b.cantidad"),
+            }}},
+            "_resGeneral": {"$sum": {"$map": {
+                "input": {"$filter": {"input": "$_reservas", "as": "r", "cond": {"$not": [_has_seat("$$r.silla")]}}},
+                "as": "r",
+                "in": _quantity("$$r.cantidad"),
+            }}},
+        }},
+        {"$set": {
+            "_vendSillas": {"$setIntersection": ["$_vendSillasTodas", "$_sillas"]},
+            "_resSillas": {"$setDifference": [
+                {"$setIntersection": ["$_resSillasTodas", "$_sillas"]},
+                "$_vendSillasTodas",
+            ]},
+        }},
+        {"$set": {
+            "capacidad": {"$cond": [
+                "$_tieneSillas",
+                {"$cond": [
+                    {"$eq": ["$_sec.tipo", "mesa"]},
+                    {"$sum": "$_capMesas.v"},
+                    {"$size": "$_sillas"},
+                ]},
+                {"$toInt": {"$ifNull": ["$_sec.capacidad", 0]}},
+            ]},
+            "vendidas": {"$cond": [
+                "$_tieneSillas",
+                {"$cond": [
+                    {"$eq": ["$_sec.tipo", "mesa"]},
+                    _table_capacity_sum("$_vendSillas"),
+                    {"$size": "$_vendSillas"},
+                ]},
+                "$_vendGeneral",
+            ]},
+            "reservadas": {"$cond": [
+                "$_tieneSillas",
+                {"$cond": [
+                    {"$eq": ["$_sec.tipo", "mesa"]},
+                    _table_capacity_sum("$_resSillas"),
+                    {"$size": "$_resSillas"},
+                ]},
+                "$_resGeneral",
+            ]},
+        }},
+        {"$set": {
+            "ocupadas": {"$add": ["$vendidas", "$reservadas"]},
+            "disponibles": {"$max": [
+                {"$subtract": ["$capacidad", {"$add": ["$vendidas", "$reservadas"]}]}, 0,
+            ]},
+        }},
+        {"$set": {
+            "ocupacionPorcentaje": _percentage("$ocupadas", "$capacidad"),
+        }},
+    ]
+
+
+def _percentage(part: str, total: str) -> dict:
+    return {"$cond": [
+        {"$gt": [total, 0]},
+        {"$round": [{"$multiply": [{"$divide": [part, total]}, 100]}, 2]},
+        0.0,
+    ]}
+
+
+def _function_sections_pipeline(
+    now: datetime,
+    event_match: dict | None = None,
+    function_match: dict | None = None,
+    seccion: str | None = None,
+) -> list[dict]:
+    """eventos -> una fila por (función, sección del recinto) con su ocupación."""
+    pipeline: list[dict] = []
+    if event_match:
+        pipeline.append({"$match": event_match})
+    pipeline.append({"$unwind": "$funciones"})
+    pipeline.append({"$match": {
+        "funciones.funcionId": {"$nin": [None, ""]},
+        **(function_match or {}),
+    }})
+    pipeline += [
+        {"$lookup": {
+            "from": "recintos",
+            "localField": "funciones.recintoId",
+            "foreignField": "_id",
+            "as": "_recinto",
+        }},
+        {"$unwind": "$_recinto"},
+        {"$unwind": "$_recinto.secciones"},
+        {"$set": {"funcionId": "$funciones.funcionId", "_sec": "$_recinto.secciones"}},
+    ]
+    if seccion:
+        pipeline.append({"$match": {"_sec.codigo": seccion}})
+    pipeline += _section_usage_stages(now)
+    return pipeline
+
+
+SECTION_FIELDS = {
+    "seccion": "$_sec.codigo",
+    "tipo": "$_sec.tipo",
+    "capacidad": 1,
+    "vendidas": 1,
+    "reservadas": 1,
+    "ocupadas": 1,
+    "disponibles": 1,
+    "ocupacionPorcentaje": 1,
+}
+
+
+def _group_by_function_stages() -> list[dict]:
+    """Agrupa las filas por sección en una fila por función con totales."""
+    return [
+        {"$group": {
+            "_id": {"eventoId": "$_id", "funcionId": "$funcionId"},
+            "nombreEvento": {"$first": "$nombre"},
+            "ciudad": {"$first": "$funciones.ciudad"},
+            "fechaHora": {"$first": "$funciones.fechaHora"},
+            "recinto": {"$first": "$_recinto.nombre"},
+            "capacidad": {"$sum": "$capacidad"},
+            "vendidas": {"$sum": "$vendidas"},
+            "reservadas": {"$sum": "$reservadas"},
+            "disponibles": {"$sum": "$disponibles"},
+            "secciones": {"$push": {
+                "seccion": "$_sec.codigo",
+                "tipo": "$_sec.tipo",
+                "capacidad": "$capacidad",
+                "vendidas": "$vendidas",
+                "reservadas": "$reservadas",
+                "ocupadas": "$ocupadas",
+                "disponibles": "$disponibles",
+                "ocupacionPorcentaje": "$ocupacionPorcentaje",
+            }},
+        }},
+        {"$set": {"ocupadas": {"$add": ["$vendidas", "$reservadas"]}}},
+        {"$set": {"ocupacionPorcentaje": _percentage("$ocupadas", "$capacidad")}},
+    ]
+
+
+def _event_function_lookup_stages(evento_id: str) -> list[dict]:
+    """Filtra órdenes por función o por evento (las órdenes guardan funcionId)."""
+    return [
+        {"$lookup": {
+            "from": "eventos",
+            "let": {"f": "$funcionId"},
+            "pipeline": [
+                {"$match": {"$expr": {"$in": ["$$f", {"$ifNull": ["$funciones.funcionId", []]}]}}},
+                {"$project": {"_id": 1}},
+            ],
+            "as": "_evento",
+        }},
+        {"$match": {"$or": [{"funcionId": evento_id}, {"_evento._id": evento_id}]}},
+        {"$unset": "_evento"},
+    ]
+
+
+def event_list_key(filters: dict | None = None) -> str:
+    clean = {key: str(value) for key, value in sorted((filters or {}).items()) if value not in (None, "")}
+    return f"event:list:{urlencode(clean)}"
+
+
+def event_detail_key(event_id: str) -> str:
+    return f"event:detail:{event_id}"
 
 
 def get_cached_events(db, redis_cli, filters: dict | None = None):
     clean_filters = filters or {}
-    key = f"event:list:{urlencode(dict(sorted(clean_filters.items())))}"
-    try:
-        cached = redis_cli.get(key)
-    except Exception:
-        cached = None
-    if cached:
-        try:
-            return json.loads(cached), "hit"
-        except json.JSONDecodeError:
-            pass
-    result = list(db.eventos.find(clean_filters))
-    try:
-        redis_cli.set(key, json.dumps(result, default=str), ex=EVENT_CACHE_TTL_SECONDS)
-    except Exception:
-        pass
-    return result, "miss"
-
-
-def _find_show(db, funcion_id: str) -> tuple[dict, dict] | tuple[None, None]:
-    event = db.eventos.find_one({"funciones.funcionId": funcion_id})
-    if not event:
-        return None, None
-    show = next(
-        (item for item in event.get("funciones", []) if item.get("funcionId") == funcion_id),
-        None,
-    )
-    return event, show
-
-
-def _active_reservations(db, funcion_id: str) -> list[dict]:
-    now = datetime.now(UTC)
-    reservations = []
-    for reservation in db.reservas.find({"funcionId": funcion_id, "estado": "activa"}):
-        expira = _parse_iso(reservation.get("expiraEn"))
-        if expira is None or expira > now:
-            reservations.append(reservation)
-    return reservations
-
-
-def _section_usage(db, funcion_id: str, section: dict) -> dict:
-    codigo = section["codigo"]
-    seats = _seat_ids(section)
-    sold_tickets = list(db.boletas.find({
-        "funcionId": funcion_id,
-        "seccion": codigo,
-        "estado": {"$in": ["valida", "usada"]},
-    }))
-
-    sold_seat_ids = {
-        ticket["silla"]
-        for ticket in sold_tickets
-        if isinstance(ticket.get("silla"), str) and ticket["silla"]
-    }
-    sold_general = sum(
-        int(ticket.get("cantidad", 1))
-        for ticket in sold_tickets
-        if not ticket.get("silla")
+    return cached_json(
+        redis_cli,
+        event_list_key(clean_filters),
+        EVENT_CACHE_TTL_SECONDS,
+        lambda: list(db.eventos.find(clean_filters)),
     )
 
-    reserved_seat_ids = set()
-    reserved_general = 0
-    for reservation in _active_reservations(db, funcion_id):
-        for item in reservation.get("items", []):
-            if item.get("seccion") != codigo:
-                continue
-            if item.get("silla"):
-                reserved_seat_ids.add(item["silla"])
-            else:
-                reserved_general += int(item.get("cantidad", 1))
 
-    if seats:
-        if section.get("tipo") == "mesa":
-            sold_ids = sold_seat_ids & set(seats)
-            reserved_ids = (reserved_seat_ids & set(seats)) - sold_seat_ids
-            table_capacity = {
-                f"{codigo}-{table['mesa']}": int(table.get("capacidad", 0))
-                for table in section.get("mesas", [])
-            }
-            sold = sum(table_capacity.get(seat_id, 0) for seat_id in sold_ids)
-            reserved = sum(table_capacity.get(seat_id, 0) for seat_id in reserved_ids)
-        else:
-            sold = len(sold_seat_ids & set(seats))
-            reserved = len((reserved_seat_ids & set(seats)) - sold_seat_ids)
-        capacity = _section_capacity(section)
-        available = max(capacity - sold - reserved, 0)
-    else:
-        capacity = _section_capacity(section)
-        sold = sold_general
-        reserved = reserved_general
-        available = max(capacity - sold - reserved, 0)
+def get_cached_event(db, redis_cli, event_id: str):
+    def compute():
+        event = db.eventos.find_one({"_id": event_id})
+        if not event:
+            # No se guarda en caché: un 404 no debe quedar memorizado.
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "Evento no encontrado")
+        return event
 
-    occupied = sold + reserved
-    porcentaje = round((occupied / capacity * 100), 2) if capacity else 0.0
-    return {
-        "seccion": codigo,
-        "tipo": section.get("tipo"),
-        "capacidad": capacity,
-        "vendidas": sold,
-        "reservadas": reserved,
-        "ocupadas": occupied,
-        "disponibles": available,
-        "ocupacionPorcentaje": porcentaje,
-    }
+    return cached_json(redis_cli, event_detail_key(event_id), EVENT_CACHE_TTL_SECONDS, compute)
 
 
 def occupancy(db, redis_cli, funcion_id: str | None = None, seccion: str | None = None) -> tuple[list, str]:
-    def compute():
-        function_ids = [funcion_id] if funcion_id else []
-        if not funcion_id:
-            function_ids = [
-                show.get("funcionId")
-                for event in db.eventos.find({})
-                for show in event.get("funciones", [])
-                if show.get("funcionId")
-            ]
-        result = []
-        for current_function_id in dict.fromkeys(function_ids):
-            _event, show = _find_show(db, current_function_id)
-            if not show:
-                continue
-            venue = db.recintos.find_one({"_id": show.get("recintoId")})
-            if not venue:
-                continue
-            for section in venue.get("secciones", []):
-                if seccion and section.get("codigo") != seccion:
-                    continue
-                usage = _section_usage(db, current_function_id, section)
-                usage["funcionId"] = current_function_id
-                result.append(usage)
-        return result
-
-    return _cached_compute(
-        db,
-        redis_cli,
-        "occupancy",
-        {"funcionId": funcion_id, "seccion": seccion},
-        compute,
+    function_match = {"funciones.funcionId": funcion_id} if funcion_id else None
+    pipeline = _function_sections_pipeline(
+        datetime.now(UTC),
+        event_match=function_match,
+        function_match=function_match,
+        seccion=seccion,
     )
+    pipeline.append({"$project": {"_id": 0, "funcionId": 1, **SECTION_FIELDS}})
+    return execute(db, redis_cli, "occupancy", {"funcionId": funcion_id, "seccion": seccion}, pipeline)
 
 
 def inventory_value(db, redis_cli, funcion_id: str | None = None) -> tuple[list, str]:
-    def compute():
-        function_ids = [funcion_id] if funcion_id else []
-        if not funcion_id:
-            function_ids = [
-                show.get("funcionId")
-                for event in db.eventos.find({})
-                for show in event.get("funciones", [])
-                if show.get("funcionId")
-            ]
-        result = []
-        for current_function_id in dict.fromkeys(function_ids):
-            _event, show = _find_show(db, current_function_id)
-            if not show:
-                continue
-            venue = db.recintos.find_one({"_id": show.get("recintoId")})
-            if not venue:
-                continue
-            prices = show.get("precios", {})
-            for section in venue.get("secciones", []):
-                codigo = section["codigo"]
-                usage = _section_usage(db, current_function_id, section)
-                price = float(prices.get(codigo, 0))
-                result.append({
-                    "funcionId": current_function_id,
-                    "seccion": codigo,
-                    "tipo": section.get("tipo"),
-                    "precio": price,
-                    "vendidas": usage["vendidas"],
-                    "reservadas": usage["reservadas"],
-                    "disponibles": usage["disponibles"],
-                    "valorInventario": price * usage["disponibles"],
-                })
-        return result
-
-    return _cached_compute(
-        db,
-        redis_cli,
-        "inventory-value",
-        {"funcionId": funcion_id},
-        compute,
+    function_match = {"funciones.funcionId": funcion_id} if funcion_id else None
+    pipeline = _function_sections_pipeline(
+        datetime.now(UTC),
+        event_match=function_match,
+        function_match=function_match,
     )
+    pipeline += [
+        {"$set": {"precio": {"$let": {
+            "vars": {"p": {"$first": {"$filter": {
+                "input": {"$objectToArray": {"$ifNull": ["$funciones.precios", {}]}},
+                "as": "p",
+                "cond": {"$eq": ["$$p.k", "$_sec.codigo"]},
+            }}}},
+            "in": {"$toDouble": {"$ifNull": ["$$p.v", 0]}},
+        }}}},
+        {"$project": {
+            "_id": 0,
+            "funcionId": 1,
+            "seccion": "$_sec.codigo",
+            "tipo": "$_sec.tipo",
+            "precio": 1,
+            "vendidas": 1,
+            "reservadas": 1,
+            "disponibles": 1,
+            "valorInventario": {"$multiply": ["$precio", "$disponibles"]},
+        }},
+    ]
+    return execute(db, redis_cli, "inventory-value", {"funcionId": funcion_id}, pipeline)
 
 
 def sales(db, redis_cli, desde: str | None = None, hasta: str | None = None, evento_id: str | None = None) -> tuple[list, str]:
@@ -348,7 +463,7 @@ def sales(db, redis_cli, desde: str | None = None, hasta: str | None = None, eve
         {"$sort": {"_id": 1}},
     ]
     if evento_id:
-        pipeline.insert(0, {"$match": {"funcionId": evento_id}})
+        pipeline[1:1] = _event_function_lookup_stages(evento_id)
     return execute(db, redis_cli, "sales", {"desde": desde, "hasta": hasta, "eventoId": evento_id}, pipeline)
 
 
@@ -378,54 +493,31 @@ def organizers(db, redis_cli) -> tuple[list, str]:
 
 
 def show_availability(db, redis_cli, evento_id: str | None = None) -> tuple[list, str]:
-    def compute():
-        events = (
-            [db.eventos.find_one({"_id": evento_id})]
-            if evento_id
-            else get_cached_events(db, redis_cli)[0]
-        )
-        result = []
-        for event in events:
-            if not event:
-                continue
-            for show in event.get("funciones", []):
-                funcion_id = show.get("funcionId")
-                venue = db.recintos.find_one({"_id": show.get("recintoId")})
-                if not venue:
-                    continue
-                sections = [
-                    _section_usage(db, funcion_id, section)
-                    for section in venue.get("secciones", [])
-                ]
-                capacity = sum(section["capacidad"] for section in sections)
-                sold = sum(section["vendidas"] for section in sections)
-                reserved = sum(section["reservadas"] for section in sections)
-                available = sum(section["disponibles"] for section in sections)
-                occupied = sold + reserved
-                result.append({
-                    "eventoId": event["_id"],
-                    "nombreEvento": event.get("nombre"),
-                    "funcionId": funcion_id,
-                    "ciudad": show.get("ciudad"),
-                    "fechaHora": show.get("fechaHora"),
-                    "recinto": venue.get("nombre"),
-                    "capacidad": capacity,
-                    "vendidas": sold,
-                    "reservadas": reserved,
-                    "ocupadas": occupied,
-                    "disponibles": available,
-                    "ocupacionPorcentaje": round(occupied / capacity * 100, 2) if capacity else 0.0,
-                    "secciones": sections,
-                })
-        return result
-
-    return _cached_compute(
-        db,
-        redis_cli,
-        "show-availability",
-        {"eventoId": evento_id},
-        compute,
+    pipeline = _function_sections_pipeline(
+        datetime.now(UTC),
+        event_match={"_id": evento_id} if evento_id else None,
     )
+    pipeline += _group_by_function_stages()
+    pipeline += [
+        {"$project": {
+            "_id": 0,
+            "eventoId": "$_id.eventoId",
+            "nombreEvento": 1,
+            "funcionId": "$_id.funcionId",
+            "ciudad": 1,
+            "fechaHora": 1,
+            "recinto": 1,
+            "capacidad": 1,
+            "vendidas": 1,
+            "reservadas": 1,
+            "ocupadas": 1,
+            "disponibles": 1,
+            "ocupacionPorcentaje": 1,
+            "secciones": 1,
+        }},
+        {"$sort": {"eventoId": 1, "fechaHora": 1, "funcionId": 1}},
+    ]
+    return execute(db, redis_cli, "show-availability", {"eventoId": evento_id}, pipeline)
 
 
 def buyers_by_age(db, redis_cli, desde: str | None = None, hasta: str | None = None, evento_id: str | None = None) -> tuple[list, str]:
@@ -434,10 +526,9 @@ def buyers_by_age(db, redis_cli, desde: str | None = None, hasta: str | None = N
         match["fechaCreacion"] = {"$gte": desde}
     if hasta:
         match.setdefault("fechaCreacion", {})["$lte"] = hasta
-    if evento_id:
-        match["funcionId"] = evento_id
     pipeline = [
         {"$match": match},
+        *(_event_function_lookup_stages(evento_id) if evento_id else []),
         {"$sort": {"fechaCreacion": -1}},
         {"$group": {
             "_id": "$compradorId",
@@ -494,6 +585,7 @@ def top_seats(db, redis_cli, limite: int = 10) -> tuple[list, str]:
 
 def sales_by_event_type(db, redis_cli) -> tuple[list, str]:
     pipeline = [
+        {"$match": {"estado": {"$ne": "reembolsada"}}},
         {"$unwind": "$items"},
         {"$group": {
             "_id": {"categoria": "$categoria", "edad": "$edadComprador"},
@@ -562,54 +654,35 @@ def revenue(db, redis_cli) -> tuple[list, str]:
 
 def low_sales(db, redis_cli, dias: int = 15) -> tuple[list, str]:
     dias = min(max(dias, 1), 365)
-    def compute():
-        now = datetime.now(UTC)
-        limit = now + timedelta(days=dias)
-        result = []
-        events, _cache_status = get_cached_events(db, redis_cli, {"estado": {"$ne": "cancelado"}})
-        for event in events:
-            for show in event.get("funciones", []):
-                if show.get("estado") in ("cancelada", "cancelado"):
-                    continue
-                show_date = _parse_iso(show.get("fechaHora"))
-                if show_date is None or show_date < now or show_date > limit:
-                    continue
-                funcion_id = show.get("funcionId")
-                venue = db.recintos.find_one({"_id": show.get("recintoId")})
-                if not venue:
-                    continue
-                sections = [
-                    _section_usage(db, funcion_id, section)
-                    for section in venue.get("secciones", [])
-                ]
-                capacity = sum(section["capacidad"] for section in sections)
-                sold = sum(section["vendidas"] for section in sections)
-                reserved = sum(section["reservadas"] for section in sections)
-                available = sum(section["disponibles"] for section in sections)
-                occupied = sold + reserved
-                porcentaje = round(occupied / capacity * 100, 2) if capacity else 0.0
-                if porcentaje < 30:
-                    result.append({
-                        "eventoId": event["_id"],
-                        "nombre": event.get("nombre"),
-                        "funcionId": funcion_id,
-                        "fechaHora": show.get("fechaHora"),
-                        "capacidad": capacity,
-                        "vendidas": sold,
-                        "reservadas": reserved,
-                        "disponibles": available,
-                        "ocupacionPorcentaje": porcentaje,
-                    })
-        result.sort(key=lambda item: (item["ocupacionPorcentaje"], item["fechaHora"] or ""))
-        return result
-
-    return _cached_compute(
-        db,
-        redis_cli,
-        "low-sales",
-        {"dias": dias},
-        compute,
+    now = datetime.now(UTC)
+    limit = now + timedelta(days=dias)
+    fecha = _to_date("$funciones.fechaHora")
+    pipeline = _function_sections_pipeline(
+        now,
+        event_match={"estado": {"$ne": "cancelado"}},
+        function_match={
+            "funciones.estado": {"$nin": ["cancelada", "cancelado"]},
+            "$expr": {"$and": [{"$gte": [fecha, now]}, {"$lte": [fecha, limit]}]},
+        },
     )
+    pipeline += _group_by_function_stages()
+    pipeline += [
+        {"$match": {"ocupacionPorcentaje": {"$lt": 30}}},
+        {"$project": {
+            "_id": 0,
+            "eventoId": "$_id.eventoId",
+            "nombre": "$nombreEvento",
+            "funcionId": "$_id.funcionId",
+            "fechaHora": 1,
+            "capacidad": 1,
+            "vendidas": 1,
+            "reservadas": 1,
+            "disponibles": 1,
+            "ocupacionPorcentaje": 1,
+        }},
+        {"$sort": {"ocupacionPorcentaje": 1, "fechaHora": 1}},
+    ]
+    return execute(db, redis_cli, "low-sales", {"dias": dias}, pipeline)
 
 
 def refunds(db, redis_cli, desde: str | None = None, hasta: str | None = None) -> tuple[list, str]:
