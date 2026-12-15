@@ -15,8 +15,14 @@ function money(value) {
   return new Intl.NumberFormat("es-CO", { style: "currency", currency: "COP", maximumFractionDigits: 0 }).format(value || 0);
 }
 
+function defaultSectionForRole(role) {
+  if (role === "organizador") return "batches";
+  if (role === "validador") return "tickets";
+  return "venues";
+}
+
 export default function AdminPanel({ role, onMessage, onAuthExpired }) {
-  const [section, setSection] = useState("venues");
+  const [section, setSection] = useState(() => defaultSectionForRole(role));
   const [venues, setVenues] = useState([]);
   const [organizers, setOrganizers] = useState([]);
   const [events, setEvents] = useState([]);
@@ -83,8 +89,10 @@ export default function AdminPanel({ role, onMessage, onAuthExpired }) {
       const eventResult = await safeCall(() => api.adminEvents.list());
       if (eventResult) setEvents(eventResult.data);
     } else if (section === "refunds") {
-      const result = await safeCall(() => api.tickets.all());
-      if (result) setTickets(result.data);
+      if (role === "administrador") {
+        const result = await safeCall(() => api.tickets.all());
+        if (result) setTickets(result.data);
+      }
     } else if (section === "tickets") {
       const result = await safeCall(() => api.tickets.all());
       if (result) setTickets(result.data);
@@ -348,6 +356,19 @@ export default function AdminPanel({ role, onMessage, onAuthExpired }) {
   }
 
   const adminOnly = role === "administrador";
+  const sections = adminOnly
+    ? [
+      ["venues", "Recintos"],
+      ["organizers", "Organizadores"],
+      ["events", "Eventos"],
+      ["stage", "Ampliar escenario"],
+      ["batches", "Lotes y facturas"],
+      ["refunds", "Devoluciones"],
+      ["tickets", "Acceso en puertas"],
+    ]
+    : role === "organizador"
+      ? [["batches", "Lotes y facturas"], ["refunds", "Devoluciones"]]
+      : [["tickets", "Acceso en puertas"]];
   if (role !== "administrador" && role !== "organizador" && role !== "validador") {
     return <section className="panel"><h2>Administración</h2><p>Tu usuario no tiene permisos para operar este módulo.</p></section>;
   }
@@ -377,15 +398,7 @@ export default function AdminPanel({ role, onMessage, onAuthExpired }) {
       </div>
 
       <nav className="admin-tabs" aria-label="Módulos administrativos">
-        {[
-          ["venues", "1. Recintos"],
-          ["organizers", "2. Organizadores"],
-          ["events", "3. Eventos"],
-          ...(adminOnly ? [["stage", "3.1 Ampliar escenario"]] : []),
-          ["batches", "4. Lotes y facturas"],
-          ["refunds", "5. Devoluciones"],
-          ["tickets", "6. Acceso en puertas"],
-        ].map(([id, label]) => (
+        {sections.map(([id, label]) => (
           <button type="button" className={section === id ? "active" : ""} key={id} onClick={() => setSection(id)}>{label}</button>
         ))}
       </nav>
@@ -667,8 +680,8 @@ export default function AdminPanel({ role, onMessage, onAuthExpired }) {
       )}
 
       {section === "refunds" && (
-        <div className="admin-grid">
-          <form className="admin-form card" onSubmit={createRefund}>
+        <div className={`admin-grid ${adminOnly ? "" : "single-column"}`}>
+          {adminOnly && <form className="admin-form card" onSubmit={createRefund}>
             <div className="form-title"><span>Paso 5</span><h3>Solicitar devolución</h3><p>La solicitud se vincula a una boleta existente.</p></div>
             <label>Boleta
               <select required value={refund.boletaId} onChange={(e) => setRefund({ ...refund, boletaId: e.target.value })}>
@@ -688,7 +701,7 @@ export default function AdminPanel({ role, onMessage, onAuthExpired }) {
             {refund.tipo === "cambio_funcion" && <label>Nueva función<input required placeholder="Ej. fn_rock_02" value={refund.nuevaFuncionId} onChange={(e) => setRefund({ ...refund, nuevaFuncionId: e.target.value })} /></label>}
             <label>Motivo<textarea required rows="4" value={refund.motivo} onChange={(e) => setRefund({ ...refund, motivo: e.target.value })} /></label>
             <button className="primary">Crear solicitud</button>
-          </form>
+          </form>}
 
           <form className="admin-form card" onSubmit={(e) => e.preventDefault()}>
             <div className="form-title"><span>Respuesta del organizador</span><h3>Aprobar o rechazar</h3><p>Ingresa el número mostrado al crear la solicitud.</p></div>

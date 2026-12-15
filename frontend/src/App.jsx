@@ -7,8 +7,24 @@ import SeatMap from "./components/SeatMap/SeatMap";
 import { cartSummary, formatMoney, parseSeatLabel, secondsUntil } from "./utils/cart";
 import { latestActiveReservation, reservationItemsToCart } from "./utils/reservations";
 import { dedupePublishedEvents, REPORT_LABELS, resolveSaleEvent } from "./utils/ui";
+import {
+  defaultReportPreferences,
+  moveVisibleReport,
+  parseReportPreferences,
+  REPORT_PREFERENCES_KEY,
+} from "./utils/reportPreferences";
+import {
+  attendanceReportSections,
+  flattenReportRows,
+  reportColumns,
+} from "./utils/reportTable";
 
 const REPORTS = REPORT_LABELS;
+const REPORT_GROUPS = [
+  ["Operación", ["occupancy", "inventory-value", "show-availability", "low-sales"]],
+  ["Ventas y finanzas", ["sales", "sales-by-type", "organizers", "revenue", "refunds"]],
+  ["Clientes y acceso", ["buyers-by-age", "top-seats", "fraud-attempts", "attendance"]],
+];
 
 const LABELS = {
   funcionId: "Función",
@@ -17,11 +33,19 @@ const LABELS = {
   reservadas: "Reservadas",
   bloqueadas: "Bloqueadas",
   disponibles: "Disponibles",
+  ocupadas: "Ocupadas",
   ventas: "Ventas",
   ingresos: "Ingresos",
+  boletas: "Boletas",
+  ordenes: "Órdenes",
   compradores: "Compradores",
   asistentes: "Asistentes",
   inasistentes: "Inasistentes",
+  evento: "Evento",
+  eventoId: "ID del evento",
+  puerta: "Puerta",
+  franjaHoraria: "Hora",
+  resultado: "Resultado",
   intentos: "Intentos",
   cantidad: "Cantidad",
   monto: "Monto",
@@ -31,16 +55,35 @@ const LABELS = {
   rango: "Rango de edad",
   nombre: "Nombre",
   ciudad: "Ciudad",
+  fecha: "Fecha",
   fechaHora: "Fecha",
   capacidad: "Capacidad",
   boletasVendidas: "Boletas vendidas",
   categoria: "Categoría",
+  organizador: "Organizador",
+  organizadorId: "ID del organizador",
+  nit: "NIT",
+  comision: "Comisión",
+  estado: "Estado",
+  eventos: "Eventos",
+  porEdad: "Desglose por edad",
+  secciones: "Secciones",
+  id: "Identificador",
+  nombreEvento: "Evento",
+  recinto: "Recinto",
+  silla: "Silla / mesa",
+  valorInventario: "Valor disponible",
+  ocupacionPorcentaje: "Ocupación",
+  tipo: "Tipo",
 };
 
 function formatReportValue(key, value) {
   if (value == null) return "-";
+  if (["ocupacionPorcentaje", "comision"].includes(key)) {
+    return `${new Intl.NumberFormat("es-CO", { maximumFractionDigits: 2 }).format(value)}%`;
+  }
   if (typeof value === "object") return Array.isArray(value) ? value.join(", ") : "-";
-  if (["ingresos", "monto", "ventasBrutas", "reembolsos", "ingresoNeto", "precio"].includes(key)) {
+  if (["ingresos", "monto", "ventasBrutas", "reembolsos", "ingresoNeto", "precio", "valorInventario"].includes(key)) {
     return new Intl.NumberFormat("es-CO", { style: "currency", currency: "COP", maximumFractionDigits: 0 }).format(value);
   }
   if (key === "fechaHora") {
@@ -48,6 +91,32 @@ function formatReportValue(key, value) {
     return Number.isNaN(date.getTime()) ? String(value) : date.toLocaleString("es-CO");
   }
   return String(value);
+}
+
+function ReportCell({ column, value }) {
+  if (Array.isArray(value) && value.some((item) => item && typeof item === "object")) {
+    const summary = column === "porEdad"
+      ? `Ver desglose por edad (${value.length})`
+      : `${value.length} ${LABELS[column]?.toLowerCase() || "elementos"}`;
+    return (
+      <details className="report-cell-details">
+        <summary>{summary}</summary>
+        <ul>
+          {value.map((item, index) => (
+            <li key={index}>
+              {item && typeof item === "object"
+                ? Object.entries(item)
+                  .filter(([, itemValue]) => itemValue != null)
+                  .map(([key, itemValue]) => `${LABELS[key] || key}: ${formatReportValue(key, itemValue)}`)
+                  .join(" · ")
+                : formatReportValue(column, item)}
+            </li>
+          ))}
+        </ul>
+      </details>
+    );
+  }
+  return formatReportValue(column, value);
 }
 
 function formatTicketDate(value) {
@@ -86,40 +155,63 @@ function userIdFromToken(token) {
   }
 }
 
-function ReportTable({ report }) {
-  const data = report.data;
-  if (!Array.isArray(data)) {
-    return (
-      <dl className="report-summary">
-        {Object.entries(data || {}).map(([key, value]) => (
-          <div key={key}><dt>{LABELS[key] || key}</dt><dd>{formatReportValue(key, value)}</dd></div>
-        ))}
-      </dl>
-    );
-  }
-  if (!data.length) {
+function ReportRows({ reportName, rows }) {
+  if (!rows.length) {
     return <p className="empty">No hay resultados para mostrar.</p>;
   }
 
-  const flat = data.map((row) => (
-    typeof row === "object" && row !== null
-      ? Object.fromEntries(Object.entries(row).filter(([key]) => !["_id", "organizador", "porEdad"].includes(key)))
-      : { resultado: row }
-  ));
-  const columns = [...new Set(flat.flatMap((row) => Object.keys(row)))].slice(0, 7);
+  const flat = flattenReportRows(reportName, rows);
+  const columns = reportColumns(reportName, flat);
+  const shortLabels = reportName === "occupancy"
+    ? { vendidas: "Vendidas", reservadas: "Reservadas", disponibles: "Libres" }
+    : reportName === "inventory-value"
+      ? { precio: "Precio/u", vendidas: "Vendidas", reservadas: "Reservadas", disponibles: "Libres", valorInventario: "Valor disp." }
+      : {};
 
   return (
     <div className="table-wrap">
       <table>
-        <thead><tr>{columns.map((column) => <th key={column}>{LABELS[column] || column}</th>)}</tr></thead>
+        <thead>
+          <tr>{columns.map((column) => (
+            <th scope="col" key={column}>{shortLabels[column] || LABELS[column] || column}</th>
+          ))}</tr>
+        </thead>
         <tbody>
           {flat.slice(0, 20).map((row, index) => (
-            <tr key={index}>{columns.map((column) => <td key={column}>{formatReportValue(column, row[column])}</td>)}</tr>
+            <tr key={index}>{columns.map((column) => (
+              <td key={column}><ReportCell column={column} value={row[column]} /></td>
+            ))}</tr>
           ))}
         </tbody>
       </table>
     </div>
   );
+}
+
+function ReportTable({ reportName, report }) {
+  const data = report.data;
+  if (reportName === "attendance") {
+    return (
+      <div className="report-facets">
+        {attendanceReportSections(data).map(({ key, label, rows }) => (
+          <section key={key}>
+            <h4>{label}</h4>
+            <ReportRows reportName={key === "porFuncion" ? "attendance-functions" : "attendance-gates"} rows={rows} />
+          </section>
+        ))}
+      </div>
+    );
+  }
+  if (!Array.isArray(data)) {
+    return (
+      <dl className="report-summary">
+        {Object.entries(data || {}).map(([key, value]) => (
+          <div key={key}><dt>{LABELS[key] || key}</dt><dd><ReportCell column={key} value={value} /></dd></div>
+        ))}
+      </dl>
+    );
+  }
+  return <ReportRows reportName={reportName} rows={data} />;
 }
 
 export default function App() {
@@ -138,6 +230,11 @@ export default function App() {
   const [reports, setReports] = useState({});
   const [reportFilters, setReportFilters] = useState({});
   const [activeReport, setActiveReport] = useState("");
+  const [selectedReport, setSelectedReport] = useState("");
+  const [reportPreferences, setReportPreferences] = useState(() => parseReportPreferences(
+    localStorage.getItem(REPORT_PREFERENCES_KEY),
+    REPORTS.map(([name]) => name),
+  ));
   const [message, setMessage] = useState("");
   const [login, setLogin] = useState({ correo: "", contrasena: "" });
   const [register, setRegister] = useState({
@@ -157,6 +254,10 @@ export default function App() {
   });
   const [authLoading, setAuthLoading] = useState(false);
   const availabilityRequest = useRef(0);
+
+  useEffect(() => {
+    localStorage.setItem(REPORT_PREFERENCES_KEY, JSON.stringify(reportPreferences));
+  }, [reportPreferences]);
 
   useEffect(() => {
     api.publicEvents()
@@ -479,6 +580,7 @@ export default function App() {
   }
 
   async function loadReport(name) {
+    if (!name) return;
     setActiveReport(name);
     if (!token) {
       setAuthMode("login");
@@ -495,6 +597,10 @@ export default function App() {
       setReports((current) => ({
         ...current,
         [name]: { data, cache: response.headers.get("X-Cache") },
+      }));
+      setReportPreferences((current) => ({
+        ...current,
+        hidden: current.hidden.filter((item) => item !== name),
       }));
     } catch (error) {
       setMessage(requestError(error));
@@ -537,6 +643,20 @@ export default function App() {
     setMessage("Sesión cerrada.");
   }
 
+  function hideReport(name) {
+    setReportPreferences((current) => ({
+      ...current,
+      hidden: [...new Set([...current.hidden, name])],
+    }));
+  }
+
+  function showReport(name) {
+    setReportPreferences((current) => ({
+      ...current,
+      hidden: current.hidden.filter((item) => item !== name),
+    }));
+  }
+
   function requestError(error) {
     if (error.status === 401) {
       localStorage.removeItem("ticketflow_token");
@@ -563,12 +683,12 @@ export default function App() {
           <strong>TicketFlow</strong>
           <span>Compra y administración de eventos</span>
         </div>
-        <nav>
+        <nav aria-label="Navegación principal">
           {[
             ["eventos", "Eventos"],
             ["boletas", "Mis boletas"],
             ...(token ? [["reservas", "Reservas"]] : []),
-            ...(token ? [["ventas", "Ventas"]] : []),
+            ...(token ? [["ventas", "Mis compras"]] : []),
             ["reportes", "Reportes"],
             ...(token ? [["administracion", "Administración"]] : []),
           ].map(([id, label]) => (
@@ -806,18 +926,18 @@ export default function App() {
       {tab === "ventas" && (
         <section className="panel">
           <div className="section-heading">
-            <h2>Mis ventas</h2>
-            <button type="button" onClick={loadSales}>Actualizar ventas</button>
+            <h2>Mis compras</h2>
+            <button type="button" onClick={loadSales}>Actualizar compras</button>
           </div>
           {salesLoading ? (
-            <p className="empty">Cargando ventas...</p>
+            <p className="empty">Cargando compras...</p>
           ) : (
             <div className="sales-grid">
               {sales.map((sale) => (
                 <article className="sale-card" key={sale._id}>
                   <div className="sale-heading">
                     <div>
-                      <span>Venta {sale._id}</span>
+                      <span>Compra {sale._id}</span>
                       <h3>{sale.eventoNombre}</h3>
                     </div>
                     <span className={`status ${sale.estado}`}>{sale.estado}</span>
@@ -841,7 +961,7 @@ export default function App() {
                   </div>
                 </article>
               ))}
-              {!sales.length && <p className="empty">No hay ventas registradas.</p>}
+              {!sales.length && <p className="empty">No hay compras registradas.</p>}
             </div>
           )}
         </section>
@@ -869,16 +989,32 @@ export default function App() {
             </div>
           ) : (
             <>
-              <div className="report-buttons">
-                {REPORTS.map(([name, label]) => (
-                  <button key={name} onClick={() => loadReport(name)}>{label}</button>
-                ))}
+              <div className="report-picker">
+                <label htmlFor="report-choice">Elegir reporte</label>
+                <div>
+                  <select id="report-choice" value={selectedReport} onChange={(event) => setSelectedReport(event.target.value)}>
+                    <option value="">Selecciona un reporte...</option>
+                    {REPORT_GROUPS.map(([group, names]) => (
+                      <optgroup label={group} key={group}>
+                        {names.map((name) => {
+                          const label = REPORTS.find(([id]) => id === name)?.[1];
+                          return <option value={name} key={name}>{label}</option>;
+                        })}
+                      </optgroup>
+                    ))}
+                  </select>
+                  <button type="button" className="primary" disabled={!selectedReport} onClick={() => loadReport(selectedReport)}>
+                    Consultar reporte
+                  </button>
+                </div>
               </div>
               {["occupancy", "inventory-value", "sales", "show-availability", "buyers-by-age", "top-seats", "low-sales", "refunds", "attendance"].includes(activeReport) && (
                 <div className="report-filters">
                   {["occupancy", "inventory-value", "show-availability", "sales", "buyers-by-age", "attendance"].includes(activeReport) && (
                     <label>
-                      ID de función o evento
+                      {["show-availability", "sales", "buyers-by-age"].includes(activeReport)
+                        ? "ID de evento o función"
+                        : "ID de función"}
                       <input
                         value={reportFilters.funcion_id || reportFilters.evento_id || ""}
                         onChange={(event) => setReportFilters((current) => ({
@@ -887,7 +1023,9 @@ export default function App() {
                             ? { evento_id: event.target.value }
                             : { funcion_id: event.target.value }),
                         }))}
-                        placeholder="Ej. fn_rock_01"
+                        placeholder={["show-availability", "sales", "buyers-by-age"].includes(activeReport)
+                          ? "Ej. evt_rock_01"
+                          : "Ej. fn_rock_01"}
                       />
                     </label>
                   )}
@@ -926,20 +1064,87 @@ export default function App() {
               )}
             </>
           )}
-          <div className="reports">
-            {REPORTS.map(([name, label]) => {
-              const report = reports[name];
-              return report ? (
-                <article key={name}>
-                  <h3>{label}</h3>
-                  <span className={`cache-badge ${report.cache === "hit" ? "hit" : ""}`}>
-                    {report.cache === "hit" ? "Datos actualizados desde caché" : "Datos consultados en MongoDB"}
-                  </span>
-                  <ReportTable report={report} />
-                </article>
-              ) : null;
-            })}
-          </div>
+          {Object.keys(reports).length > 0 && (
+            <>
+              <div className="report-board-heading">
+                <div>
+                  <h3>Informes consultados</h3>
+                  <p>Ordena, oculta o restaura las tarjetas de este tablero.</p>
+                </div>
+                <div className="report-board-actions">
+                  <details className="hidden-reports">
+                    <summary>Ocultos ({reportPreferences.hidden.filter((name) => reports[name]).length})</summary>
+                    <div>
+                      {reportPreferences.hidden.filter((name) => reports[name]).map((name) => (
+                        <button type="button" key={name} onClick={() => showReport(name)}>
+                          Mostrar {REPORTS.find(([id]) => id === name)?.[1]}
+                        </button>
+                      ))}
+                      {!reportPreferences.hidden.some((name) => reports[name]) && <span>No hay informes ocultos.</span>}
+                    </div>
+                  </details>
+                  <button
+                    type="button"
+                    className="secondary"
+                    onClick={() => setReportPreferences(defaultReportPreferences(REPORTS.map(([name]) => name)))}
+                  >
+                    Restablecer tablero
+                  </button>
+                </div>
+              </div>
+              <div className="reports">
+                {reportPreferences.order
+                  .filter((name) => reports[name] && !reportPreferences.hidden.includes(name))
+                  .map((name, index, visibleNames) => {
+                    const report = reports[name];
+                    const label = REPORTS.find(([id]) => id === name)?.[1];
+                    return (
+                      <article key={name}>
+                        <div className="report-card-heading">
+                          <h3>{label}</h3>
+                          <div className="report-card-actions">
+                            <button
+                              type="button"
+                              aria-label={`Mover ${label} antes`}
+                              title="Mover antes"
+                              disabled={index === 0}
+                              onClick={() => setReportPreferences((current) => ({
+                                ...current,
+                                order: moveVisibleReport(current.order, visibleNames, name, -1),
+                              }))}
+                            >↑</button>
+                            <button
+                              type="button"
+                              aria-label={`Mover ${label} después`}
+                              title="Mover después"
+                              disabled={index === visibleNames.length - 1}
+                              onClick={() => setReportPreferences((current) => ({
+                                ...current,
+                                order: moveVisibleReport(current.order, visibleNames, name, 1),
+                              }))}
+                            >↓</button>
+                            <button type="button" aria-label={`Ocultar ${label}`} title="Ocultar informe" onClick={() => hideReport(name)}>×</button>
+                          </div>
+                        </div>
+                        <span className={`cache-badge ${report.cache === "hit" ? "hit" : ""}`}>
+                          {report.cache === "hit" ? "Datos desde caché" : "Consultado en MongoDB"}
+                        </span>
+                        {name === "top-seats" && (
+                          <p className="report-note">Ranking combinado de todas las funciones, agrupado por sección y silla o mesa.</p>
+                        )}
+                        {["occupancy", "inventory-value"].includes(name) && (
+                          <p className="report-note">Cada fila corresponde a una sección de la función.</p>
+                        )}
+                        <ReportTable reportName={name} report={report} />
+                      </article>
+                    );
+                  })}
+                {!reportPreferences.order.some((name) => reports[name] && !reportPreferences.hidden.includes(name)) && (
+                  <p className="empty">Todas las tarjetas están ocultas. Restáuralas desde «Ocultos».</p>
+                )}
+              </div>
+            </>
+          )}
         </section>
       )}
 
